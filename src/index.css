@@ -1,0 +1,153 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Charcoal UI usa botões em formato pílula por padrão. O MicaHub usa cantos
+   discretos para manter a linguagem visual de produto desktop. */
+.charcoal-button {
+  border-radius: 10px;
+  font-weight: 600;
+}
+
+.charcoal-icon-button {
+  border-radius: 10px;
+}
+
+/* Identidade do MicaHub nos tokens do Charcoal: superfícies charcoal e
+   destaque verde suave no lugar do azul padrão da biblioteca. */
+:root[data-theme="dark"] {
+  --charcoal-color-background-default: #0d0d0c;
+  --charcoal-color-container-default: #1f1f1d;
+  --charcoal-color-border-default: rgba(255, 255, 255, 0.07);
+
+  --charcoal-color-text-default: #f4f2ee;
+  --charcoal-color-text-secondary-default: #dcd9d3;
+  --charcoal-color-text-tertiary-default: #b5b2aa;
+  --charcoal-color-text-placeholder-default: #7a7770;
+
+  --charcoal-color-container-primary-default: #6ee7a0;
+  --charcoal-color-container-primary-hover: #8ff3bc;
+  --charcoal-color-container-primary-press: #59d68f;
+  --charcoal-color-text-on-primary-default: #06120b;
+  --charcoal-color-text-on-primary-hover: #06120b;
+  --charcoal-color-text-on-primary-press: #06120b;
+  --charcoal-color-icon-on-primary-default: #06120b;
+  --charcoal-color-icon-on-primary-hover: #06120b;
+  --charcoal-color-icon-on-primary-press: #06120b;
+
+  --charcoal-color-container-secondary-default: rgba(255, 255, 255, 0.06);
+  --charcoal-color-container-secondary-default-a: rgba(255, 255, 255, 0.05);
+  --charcoal-color-container-secondary-hover-a: rgba(255, 255, 255, 0.08);
+  --charcoal-color-container-secondary-press-a: rgba(255, 255, 255, 0.12);
+}
+
+.charcoal-dropdown-selector-button {
+  height: 32px;
+  border-radius: 10px;
+}
+
+.charcoal-dropdown-selector-button:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-ink-950 text-mist-100 font-sans antialiased;
+    overflow: hidden;
+    margin: 0;
+  }
+
+  ::selection {
+    background: rgba(110, 231, 160, 0.24);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2b2b28 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #2b2b28;
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #3a3a36;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  textarea {
+    field-sizing: content;
+  }
+
+  /* Movimento é enfeite: quem pediu redução no sistema não recebe nenhuma. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  input:focus-visible {
+    @apply outline-none ring-2 ring-accent/35;
+  }
+}
+
+@layer utilities {
+  .drag-region {
+    -webkit-app-region: drag;
+  }
+
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .hairline {
+    @apply border border-white/[0.06];
+  }
+
+  /* Superfície padrão de cartões e painéis elevados. */
+  .surface {
+    @apply rounded-card border border-white/[0.06] bg-ink-850;
+  }
+
+  .surface-hover {
+    @apply transition-colors hover:border-white/[0.1] hover:bg-ink-800;
+  }
+
+  .control {
+    @apply flex h-8 items-center gap-1.5 rounded-[10px] border border-white/[0.08] px-2.5 text-2xs text-mist-300 transition-colors hover:border-white/[0.14] hover:bg-white/[0.04] hover:text-mist-100;
+  }
+
+  .scroll-fade {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      black 16px,
+      black calc(100% - 16px),
+      transparent 100%
+    );
+  }
+}
