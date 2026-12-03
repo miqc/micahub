@@ -190,6 +190,44 @@ pub enum RunStatus {
     Error,
 }
 
+/// Tarefa do plano do agente (`todo` tool).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoTask {
+    pub content: String,
+    /// `pending`, `in_progress` ou `completed`.
+    pub status: String,
+}
+
+/// Fase do plano: agrupa tarefas relacionadas.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoPhase {
+    pub name: String,
+    pub tasks: Vec<TodoTask>,
+}
+
+impl TodoPhase {
+    fn from_value(value: &Value) -> Option<Self> {
+        let name = string_field(value, "name").unwrap_or_default();
+        let tasks = value
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|task| {
+                        Some(TodoTask {
+                            content: string_field(task, "content")?,
+                            status: string_field(task, "status").unwrap_or_else(|| "pending".into()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self { name, tasks })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -205,10 +243,12 @@ pub struct SessionInfo {
     pub thinking_level: Option<String>,
     /// Níveis que o modelo atual aceita.
     pub thinking_levels: Vec<String>,
+    /// Plano de tarefas do agente, quando existe.
+    pub todos: Vec<TodoPhase>,
 }
 
 impl SessionInfo {
-    fn from_state(state: &Value) -> Self {
+    pub fn from_state(state: &Value) -> Self {
         let model = state.get("model");
         let context = state.get("contextUsage");
         Self {
@@ -230,6 +270,11 @@ impl SessionInfo {
                         .map(str::to_owned)
                         .collect()
                 })
+                .unwrap_or_default(),
+            todos: state
+                .get("todoPhases")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(TodoPhase::from_value).collect())
                 .unwrap_or_default(),
         }
     }
@@ -283,6 +328,8 @@ pub enum OmpEvent {
         preview: String,
     },
     FileChange {
+        /// Chamada de ferramenta que produziu a mudança (`toolCallId`).
+        id: String,
         change: FileChange,
     },
     Activity {
@@ -671,6 +718,38 @@ mod tests {
         assert_eq!(message.tool_calls.len(), 1);
         assert_eq!(message.tool_calls[0].name, "read");
         assert_eq!(message.stop_reason.as_deref(), Some("toolUse"));
+    }
+
+    /// Payload confirmado por sonda RPC direta no `omp.exe` (`get_state`),
+    /// sem chamada de modelo.
+    #[test]
+    fn plano_de_tarefas_do_estado_vira_fases() {
+        let state = json!({
+            "sessionId": "s1",
+            "todoPhases": [
+                { "name": "Preparação", "tasks": [
+                    { "content": "Ler o projeto", "status": "completed" },
+                    { "content": "Escrever o teste", "status": "in_progress" },
+                    { "content": "Rodar o build", "status": "pending" }
+                ]}
+            ]
+        });
+        let info = SessionInfo::from_state(&state);
+        assert_eq!(info.todos.len(), 1);
+        assert_eq!(info.todos[0].name, "Preparação");
+        assert_eq!(info.todos[0].tasks.len(), 3);
+        assert_eq!(info.todos[0].tasks[0].status, "completed");
+        assert_eq!(info.todos[0].tasks[1].content, "Escrever o teste");
+    }
+
+    #[test]
+    fn sessao_sem_plano_nao_cria_tarefas() {
+        assert!(SessionInfo::from_state(&json!({ "sessionId": "s2" })).todos.is_empty());
+        let info = SessionInfo::from_state(&json!({
+            "todoPhases": [{ "name": "F", "tasks": [{ "content": "x" }] }]
+        }));
+        // Tarefa sem status declarado conta como pendente.
+        assert_eq!(info.todos[0].tasks[0].status, "pending");
     }
 
     #[test]

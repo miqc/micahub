@@ -1,94 +1,15 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useEffect, useRef } from "react";
-import { categoryLabel, countStatus } from "../lib/activity";
+import { countStatus } from "../lib/activity";
 import { DURATION, EASE, fadeIn, quick } from "../lib/motion";
-import type { ActivityEntry } from "../types";
+import type { ActivityEntry, TodoPhase } from "../types";
+import { ActivityBlock } from "./ActivityBlock";
 import { Icon } from "./icons";
+import { TodoPanel } from "./TodoPanel";
 import { EmptyActivityArt } from "./illustrations";
 
 const OPEN_WIDTH = 304;
 const DOCK_WIDTH = 40;
-
-/** Cor do estado; a troca é animada na linha, sem classe que pisque. */
-const STATUS_COLOR: Record<ActivityEntry["status"], string> = {
-  running: "rgb(110, 231, 160)",
-  done: "rgba(110, 231, 160, 0.6)",
-  error: "rgb(248, 113, 113)",
-  warning: "rgb(251, 191, 36)",
-  info: "rgb(92, 92, 86)",
-};
-
-function elapsed(entry: ActivityEntry) {
-  const end = entry.endedAt ?? Date.now();
-  const ms = Math.max(0, end - entry.startedAt);
-  if (ms < 1000) return `${ms}ms`;
-  const seconds = ms / 1000;
-  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m ${Math.round(seconds % 60)}s`;
-}
-
-function ActivityRow({ entry }: { entry: ActivityEntry }) {
-  const isTool = entry.kind === "tool";
-
-  return (
-    <motion.li
-      layout="position"
-      initial={{ opacity: 0, y: 6 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -4 }}
-      transition={quick}
-      className="flex flex-col gap-1 rounded-[10px] border border-white/[0.05] bg-ink-850 px-2.5 py-2"
-    >
-      <div className="flex items-center gap-2">
-        <motion.span
-          animate={{
-            backgroundColor: STATUS_COLOR[entry.status],
-            scale: entry.status === "running" ? [1, 1.3, 1] : 1,
-          }}
-          transition={
-            entry.status === "running"
-              ? { duration: 1.4, repeat: Infinity, ease: "easeInOut" }
-              : quick
-          }
-          className="h-1.5 w-1.5 shrink-0 rounded-full"
-        />
-        <span className="shrink-0 text-mist-500">
-          <Icon name={isTool ? "tools" : "dot"} size={11} />
-        </span>
-        <span className="min-w-0 flex-1 truncate text-[11.5px] text-mist-200">
-          {entry.label ?? entry.name}
-        </span>
-        {entry.kind === "tool" ? (
-          <span className="shrink-0 text-[9.5px] uppercase tracking-[0.08em] text-mist-500">
-            {categoryLabel(entry.category)}
-          </span>
-        ) : null}
-        <span className="shrink-0 text-[10px] tabular-nums text-mist-500">
-          {elapsed(entry)}
-        </span>
-      </div>
-
-      {entry.detail ? (
-        <p
-          title={entry.detail}
-          className="line-clamp-2 break-words pl-[26px] font-mono text-[10.5px] leading-4 text-mist-500"
-        >
-          {entry.detail}
-        </p>
-      ) : null}
-
-      {entry.preview ? (
-        <pre
-          title={entry.preview}
-          className="max-h-24 overflow-hidden whitespace-pre-wrap break-words rounded-md bg-ink-950/70 px-2 py-1.5 font-mono text-[10px] leading-4 text-mist-400"
-        >
-          {entry.preview}
-        </pre>
-      ) : null}
-    </motion.li>
-  );
-}
 
 function Dock({
   running,
@@ -151,10 +72,15 @@ function Dock({
 export function ActivityPanel({
   open,
   activity,
+  todos,
+  streaming,
   onToggle,
 }: {
   open: boolean;
   activity: ActivityEntry[];
+  /** Plano do agente: aparece no topo, em vez de virar um bloco. */
+  todos: TodoPhase[];
+  streaming: boolean;
   onToggle: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -169,6 +95,8 @@ export function ActivityPanel({
 
   const running = countStatus(activity, "running");
   const errors = countStatus(activity, "error");
+  // Contagem sem o `todo`: ele é mostrado no painel de tarefas.
+  const visibleCount = activity.filter((entry) => entry.name !== "todo").length;
   const width = open ? OPEN_WIDTH : activity.length > 0 ? DOCK_WIDTH : 0;
 
   return (
@@ -221,6 +149,8 @@ export function ActivityPanel({
               </button>
             </div>
 
+            <TodoPanel phases={todos} streaming={streaming} />
+
             <AnimatePresence initial={false}>
               {errors > 0 ? (
                 <motion.p
@@ -259,9 +189,11 @@ export function ActivityPanel({
               ) : (
                 <ul className="flex flex-col gap-1.5">
                   <AnimatePresence initial={false}>
-                    {activity.map((entry) => (
-                      <ActivityRow key={entry.id} entry={entry} />
-                    ))}
+                    {activity
+                      .filter((entry) => entry.name !== "todo")
+                      .map((entry) => (
+                        <ActivityBlock key={entry.id} entry={entry} />
+                      ))}
                   </AnimatePresence>
                 </ul>
               )}
@@ -269,8 +201,7 @@ export function ActivityPanel({
 
             <div className="flex shrink-0 items-center border-t border-white/[0.04] px-3 py-2 text-[10.5px] text-mist-500">
               <span>
-                {activity.length}{" "}
-                {activity.length === 1 ? "evento" : "eventos"}
+                {visibleCount} {visibleCount === 1 ? "evento" : "eventos"}
               </span>
             </div>
           </motion.aside>

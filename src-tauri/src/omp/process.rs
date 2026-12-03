@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -32,6 +32,14 @@ pub const EVENT_NAME: &str = "omp://event";
 const REASONING_LANGUAGE: &str = "OBRIGATÓRIO: escreva TODO o seu raciocínio interno (bloco de thinking) em \
 português do Brasil, sem exceção, mesmo quando a pergunta do usuário estiver em inglês ou em outro idioma. \
 Nunca use inglês no thinking. A resposta final continua no idioma do usuário.";
+
+/// Imagem anexada a um prompt: base64 puro + tipo MIME.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub data: String,
+    pub mime_type: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +60,9 @@ struct Inner {
 
 pub struct Bridge {
     app: AppHandle,
+    /// Canal de eventos desta instância. Duas sessões vivas ao mesmo tempo
+    /// (painéis lado a lado) publicam em canais distintos.
+    channel: String,
     inner: Mutex<Inner>,
     seq: AtomicU64,
     /// Identifica a instância atual do processo. Tarefas de leitura de uma
@@ -62,9 +73,10 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn new(app: AppHandle) -> Arc<Self> {
+    pub fn new(app: AppHandle, channel: &str) -> Arc<Self> {
         Arc::new(Self {
             app,
+            channel: channel.to_string(),
             inner: Mutex::new(Inner {
                 pid: None,
                 stdin: None,
@@ -82,7 +94,7 @@ impl Bridge {
     }
 
     fn emit(&self, event: OmpEvent) {
-        if let Err(error) = self.app.emit(EVENT_NAME, &event) {
+        if let Err(error) = self.app.emit(&self.channel, &event) {
             eprintln!("[micahub] falha ao emitir evento: {error}");
         }
     }
@@ -265,12 +277,16 @@ impl Bridge {
                         if reader_bridge.generation.load(Ordering::SeqCst) != generation {
                             break;
                         }
-                        if reader_bridge.handle_stdout_line(&line) {
+                        let (is_ready, refresh) =
+                            reader_bridge.handle_stdout_line(&line);
+                        if is_ready {
                             // `ready`: pede o estado inicial (modelo, sessão, contexto)
                             // e a lista de modelos disponíveis.
                             let _ = reader_bridge.refresh_state().await;
                             let _ = reader_bridge.request_models().await;
                             let _ = reader_bridge.request_model_catalog().await;
+                        } else if refresh {
+                            let _ = reader_bridge.refresh_state().await;
                         }
                     }
                     Err(error) => {
@@ -339,23 +355,32 @@ impl Bridge {
         })
     }
 
-    /// Retorna `true` quando o frame foi o `ready` do protocolo.
-    fn handle_stdout_line(&self, line: &str) -> bool {
+    /// Retorna se o frame foi o `ready` e se o estado precisa ser relido.
+    fn handle_stdout_line(self: &Arc<Self>, line: &str) -> (bool, bool) {
         match serde_json::from_str::<Value>(line) {
             Ok(frame) => {
                 let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
                 let is_ready = frame_type == "ready";
                 // Resumo de arquivos alterados: medido aqui, antes do evento
                 // genérico, para chegar na mesma ordem do turno.
+                // A ferramenta `todo` muda o plano e o fim do turno fecha o
+                // que sobrou dele (inclusive interrompido): em ambos os casos o
+                // estado é relido para o painel receber as fases atuais.
+                let mut refresh = false;
                 match frame_type {
                     "tool_execution_start" => self.tool_started(&frame),
-                    "tool_execution_end" => self.tool_finished(&frame),
+                    "tool_execution_end" => {
+                        self.tool_finished(&frame);
+                        refresh =
+                            frame.get("toolName").and_then(Value::as_str) == Some("todo");
+                    }
+                    "prompt_result" => refresh = true,
                     _ => {}
                 }
                 for event in protocol::translate(&frame) {
                     self.emit(event);
                 }
-                is_ready
+                (is_ready, refresh)
             }
             Err(_) => {
                 // Linha fora do protocolo: produção de um launcher/aviso.
@@ -364,7 +389,7 @@ impl Bridge {
                     source: "omp".into(),
                     message: protocol::truncate(line, 600),
                 });
-                false
+                (false, false)
             }
         }
     }
@@ -382,9 +407,13 @@ impl Bridge {
             Ok(mut tools) => tools.on_end(frame),
             Err(_) => None,
         };
-        if let Some(change) = change {
-            self.emit(OmpEvent::FileChange { change });
-        }
+        let Some(change) = change else { return };
+        let id = frame
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.emit(OmpEvent::FileChange { id, change });
     }
 
     pub async fn send_command(&self, command: Value) -> Result<(), String> {
@@ -406,10 +435,27 @@ impl Bridge {
         Ok(())
     }
 
-    pub async fn prompt(&self, message: &str) -> Result<String, String> {
+    /// Envia um prompt, com imagens anexadas quando houver.
+    ///
+    /// O formato é o do próprio protocolo: `{ type: "image", data, mimeType }`,
+    /// com `data` em base64 puro (sem prefixo `data:`).
+    pub async fn prompt(&self, message: &str, images: &[ImageAttachment]) -> Result<String, String> {
         let id = self.next_id();
-        self.send_command(json!({ "id": id, "type": "prompt", "message": message }))
-            .await?;
+        let mut command = json!({ "id": id, "type": "prompt", "message": message });
+        if !images.is_empty() {
+            let payload: Vec<serde_json::Value> = images
+                .iter()
+                .map(|image| {
+                    json!({
+                        "type": "image",
+                        "data": image.data,
+                        "mimeType": image.mime_type,
+                    })
+                })
+                .collect();
+            command["images"] = serde_json::Value::Array(payload);
+        }
+        self.send_command(command).await?;
         Ok(id)
     }
 
