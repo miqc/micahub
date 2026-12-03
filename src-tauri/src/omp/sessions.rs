@@ -30,7 +30,7 @@ const MAX_HISTORY_MESSAGES: usize = 400;
 /// Quanto de cada arquivo é lido só para montar a lista (título + 1ª mensagem).
 const HEAD_BYTES: u64 = 512 * 1024;
 /// Limite do título derivado da primeira mensagem do usuário.
-const TITLE_LIMIT: usize = 90;
+const TITLE_LIMIT: usize = 52;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,7 +245,7 @@ fn summarize(path: &Path, updated_at: u64) -> Option<SessionSummary> {
     }
 
     let title = if title.is_empty() {
-        let derived = first_line(&first_message);
+        let derived = derive_title(&first_message);
         if derived.is_empty() {
             // Sessão aberta e nunca usada: fica fora do histórico.
             return None;
@@ -262,6 +262,63 @@ fn summarize(path: &Path, updated_at: u64) -> Option<SessionSummary> {
         cwd,
         updated_at,
     })
+}
+
+/// Título que o próprio OMP gravou no arquivo (`title` / `title_change`).
+///
+/// Diferente do resumo, aqui não há derivação: `None` significa que o arquivo
+/// não tem título e que gerar um é decisão de quem chama.
+pub fn stored_title(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file.take(HEAD_BYTES));
+    let mut title = String::new();
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match kind(&value) {
+            "title" | "title_change" => {
+                if let Some(text) = value.get("title").and_then(Value::as_str) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        title = text.to_string();
+                    }
+                }
+            }
+            "session" => {
+                if title.is_empty() {
+                    if let Some(text) = value.get("title").and_then(Value::as_str) {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            title = text.to_string();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+/// Resumo de uma sessão específica, para atualizar só ela na interface.
+///
+/// O OMP gera o título em segundo plano, depois do primeiro turno: em vez de
+/// reler o diretório inteiro, a interface pergunta apenas pelo arquivo ativo.
+pub fn summary(path: &Path) -> Result<Option<SessionSummary>, String> {
+    let path = ensure_allowed(path)?;
+    let updated_at = std::fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(summarize(&path, updated_at))
 }
 
 /// Lê a conversa completa de um arquivo de sessão.
@@ -429,18 +486,54 @@ fn message_text(value: &Value) -> String {
     String::new()
 }
 
-fn first_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let compact = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() <= TITLE_LIMIT {
-        return compact;
+/// Título curto derivado da primeira mensagem, sem chamar modelo.
+///
+/// O OMP gera títulos com um modelo (`title.generator`) e grava
+/// `{"type":"title","title":…}` no arquivo da sessão; quando isso não acontece,
+/// a lista precisa de um nome legível. Aqui a mensagem vira um título: marcação
+/// do markdown sai, saudações de abertura são descartadas e o corte acontece
+/// em fim de palavra — não no meio.
+/// Título curto derivado da primeira mensagem, sem chamar modelo.
+///
+/// O OMP gera títulos com um modelo (`title.generator`) e grava
+/// `{"type":"title","title":…}` no arquivo da sessão; quando isso não acontece,
+/// a lista precisa de um nome legível. Aqui a mensagem vira um título: marcação
+/// do markdown sai, saudações de abertura são descartadas e o corte acontece
+/// em fim de palavra — não no meio.
+fn derive_title(text: &str) -> String {
+    let cleaned: String = text
+        .replace("```", " ")
+        .replace(['`', '*', '_', '#', '>', '|'], " ")
+        .chars()
+        .collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // "olá", "bom dia", "por favor" no começo não identificam a conversa.
+    let mut words: Vec<&str> = compact.split(' ').collect();
+    const GREETINGS: &[&str] = &[
+        "oi", "ola", "olá", "eai", "eae", "hey", "hi", "hello", "bom", "boa",
+        "dia", "tarde", "noite", "por", "favor", "pode", "poderia", "consegue",
+    ];
+    while words.len() > 1
+        && GREETINGS.contains(&words[0].to_lowercase().trim_end_matches(['.', ',', '!', '?']))
+    {
+        words.remove(0);
     }
+    let joined = words.join(" ");
+    let compact = if joined.trim().is_empty() { compact } else { joined };
+
+    if compact.chars().count() <= TITLE_LIMIT {
+        return compact.trim_end_matches(['.', ',', ';']).to_string();
+    }
+
+    // Corta na última palavra inteira antes do limite.
     let head: String = compact.chars().take(TITLE_LIMIT).collect();
-    format!("{head}…")
+    let cut = head.rfind(' ').filter(|index| *index > TITLE_LIMIT / 2);
+    let head = match cut {
+        Some(index) => head[..index].to_string(),
+        None => head,
+    };
+    format!("{}…", head.trim_end_matches(['.', ',', ';']))
 }
 
 #[cfg(test)]
@@ -497,5 +590,85 @@ mod tests {
 
         std::env::remove_var("MICAHUB_OMP_SESSIONS");
         fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    fn temp_session(body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "micahub-stored-title-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sessao.jsonl");
+        std::fs::write(&file, body).unwrap();
+        file
+    }
+
+    #[test]
+    fn titulo_gravado_pelo_omp_e_reaproveitado() {
+        let file = temp_session(
+            "{\"type\":\"title\",\"title\":\"\"}\n\
+             {\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"C:/p\"}\n\
+             {\"type\":\"title_change\",\"title\":\"Parser do protocolo\"}\n",
+        );
+        assert_eq!(stored_title(&file).as_deref(), Some("Parser do protocolo"));
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn sessao_sem_titulo_nao_inventa_um() {
+        let file = temp_session(
+            "{\"type\":\"title\",\"title\":\"\"}\n\
+             {\"type\":\"session\",\"id\":\"s2\",\"cwd\":\"C:/p\"}\n",
+        );
+        assert_eq!(stored_title(&file), None);
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn titulo_curto_vira_nome_legivel() {
+        assert_eq!(derive_title("Ajuste o layout do composer"), "Ajuste o layout do composer");
+    }
+
+    #[test]
+    fn saudacao_inicial_e_descartada() {
+        assert_eq!(
+            derive_title("olá, pode revisar o parser do protocolo?"),
+            "revisar o parser do protocolo?"
+        );
+        assert_eq!(derive_title("bom dia, gere o instalador"), "gere o instalador");
+    }
+
+    #[test]
+    fn marcacao_do_markdown_nao_aparece_no_titulo() {
+        assert_eq!(
+            derive_title("**Corrija** o `build` do projeto"),
+            "Corrija o build do projeto"
+        );
+    }
+
+    #[test]
+    fn corte_respeita_limite_de_palavra() {
+        let title = derive_title(
+            "Preciso que você implemente um sistema completo de gerenciamento de projetos com persistência",
+        );
+        assert!(title.ends_with('…'), "corte esperado: {title}");
+        assert!(title.chars().count() <= TITLE_LIMIT + 1, "tamanho: {title}");
+        // Não corta no meio de uma palavra: o trecho antes de "…" é palavra inteira.
+        let head = title.trim_end_matches('…');
+        assert!(!head.ends_with(' '));
+        assert!(title.contains("sistema"), "corte cedo demais: {title}");
+    }
+
+    #[test]
+    fn mensagem_vazia_ou_so_marcacao_nao_gera_titulo() {
+        assert_eq!(derive_title(""), "");
+        assert_eq!(derive_title("   "), "");
     }
 }
