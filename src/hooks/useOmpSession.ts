@@ -1,13 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { patchActivity, upsertActivity } from "../lib/activity";
+import {
+  appendActivityOutput,
+  patchActivity,
+  toolsSince,
+  upsertActivity,
+  upsertTurnStatus,
+} from "../lib/activity";
+import { classifyTool } from "../lib/activity-blocks";
+import {
+  NO_PLAN_TRACKING,
+  planIsStale,
+  trackPlan,
+  trackTurnEnded,
+  type PlanTracking,
+} from "../lib/todos";
 import {
   applyDeltas,
   appendUserTurn,
   createLiveMessage,
   dropEmptyLive,
   finalizeLive,
+  historyMessages,
   interruptStreaming,
   settleTurn,
   type DeltaBatch,
@@ -17,6 +32,7 @@ import type {
   ChatMessage,
   Environment,
   FileChange,
+  ImageAttachment,
   Launch,
   ModelEntry,
   ModelInfo,
@@ -27,7 +43,8 @@ import type {
   SessionSummary,
 } from "../types";
 
-const EVENT_NAME = "omp://event";
+/** Canal de eventos de cada painel; o backend publica no canal do slot. */
+const CHANNELS = ["omp://event", "omp://event/2"] as const;
 
 export const inTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -59,10 +76,20 @@ function errorText(error: unknown): string {
  * `lib/conversation` e `lib/activity`) e dispara comandos. Nada de regra de
  * apresentação aqui.
  */
-export function useOmpSession() {
+/**
+ * Uma sessão viva do OMP.
+ *
+ * `slot` 0 é o painel principal; `slot` 1 é o painel ao lado. Cada slot tem
+ * processo, estado e canal de eventos próprios — é o que permite digitar nas
+ * duas conversas ao mesmo tempo.
+ */
+export function useOmpSession(slot: 0 | 1 = 0) {
   const [phase, setPhase] = useState<RunStatus>("stopped");
   const [connected, setConnected] = useState(false);
   const [session, setSession] = useState<SessionInfo | null>(null);
+  /** Plano que sobrou de um turno interrompido (deixa de valer até ser trocado). */
+  const [planTracking, setPlanTracking] =
+    useState<PlanTracking>(NO_PLAN_TRACKING);
   const [models, setModels] = useState<ModelInfo[]>([]);
   // Catálogo do OMP: papéis de cada modelo e o nível de raciocínio por modelo.
   const [catalog, setCatalog] = useState<ModelEntry[]>([]);
@@ -75,6 +102,8 @@ export function useOmpSession() {
   const [autoApprove, setAutoApprove] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  // Conta turnos concluídos: é o gatilho para atualizar o custo do dia.
+  const [turnCount, setTurnCount] = useState(0);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   // Caminho da conversa que está sendo reaberta (bloqueia cliques repetidos).
   const [resuming, setResuming] = useState<string | null>(null);
@@ -86,6 +115,20 @@ export function useOmpSession() {
   // Resumo do turno corrente: quando começou e o que foi alterado no disco.
   const turnStartedAt = useRef<number | null>(null);
   const turnChanges = useRef<FileChange[]>([]);
+  // Espelho da lista de atividades: `finishTurn` precisa dela sem recriar o
+  // callback a cada evento (o que reassinaria o listener do OMP).
+  const activityRef = useRef<ActivityEntry[]>([]);
+  // Espelho da conversa: a ferramenta precisa saber qual mensagem do assistente
+  // estava em cena quando começou, para se ancorar nela.
+  const messagesRef = useRef<ChatMessage[]>([]);
+  // Arquivo da sessão ativa: o título é buscado nele, não no diretório todo.
+  const sessionFileRef = useRef<string | null>(null);
+  // Espelho do estado da sessão para os handlers de evento (sem re-registro).
+  const sessionRef = useRef<SessionInfo | null>(null);
+  // Espelho do rastreio do plano para os handlers de evento.
+  const planTrackingRef = useRef<PlanTracking>(NO_PLAN_TRACKING);
+  // Primeira mensagem do usuário nesta conversa: semente do título.
+  const firstMessageRef = useRef<string | null>(null);
   // Trava de envio: um segundo Enter (ou um atalho) não abre outro turno.
   const busy = useRef(false);
   const seq = useRef(0);
@@ -118,14 +161,92 @@ export function useOmpSession() {
     setMessages((prev) => applyDeltas(prev, id, batch, model, Date.now()));
   }, []);
 
+  // Timers da atualização do título: o OMP o gera depois do primeiro turno.
+  const titleTimers = useRef<number[]>([]);
+
+  /**
+   * Busca o título da sessão ativa e atualiza só a entrada dela na lista.
+   *
+   * O OMP gera o título em segundo plano (`autoTitle`) e o grava no arquivo da
+   * sessão; até ele chegar, a lista mostra a primeira mensagem como nome. Duas
+   * tentativas curtas cobrem a latência sem varrer o diretório inteiro.
+   */
+  const refreshActiveTitle = useCallback(async (path: string) => {
+    if (!inTauri) return;
+    try {
+      const summary = await invoke<SessionSummary | null>(
+        "omp_session_summary",
+        { path },
+      );
+      if (!summary) return;
+      setSessions((prev) =>
+        prev.map((item) => (item.path === summary.path ? summary : item)),
+      );
+    } catch {
+      // Título é complementar: uma falha de leitura não afeta a conversa.
+    }
+  }, []);
+
+  /**
+   * Pede um título ao modelo, em segundo plano.
+   *
+   * Uma vez por conversa: o backend guarda o resultado e devolve o existente
+   * se já houver, então repetir a chamada não custa tokens. A lista é
+   * atualizada só naquela linha, sem recarregar o histórico.
+   */
+  const requestTitle = useCallback(async (path: string, seed: string) => {
+    if (!inTauri || !seed.trim()) return;
+    try {
+      const title = await invoke<string | null>("omp_generate_title", {
+        path,
+        seed,
+      });
+      if (!title) return;
+      setSessions((prev) =>
+        prev.map((item) => (item.path === path ? { ...item, title } : item)),
+      );
+    } catch {
+      // Título é complementar: falhar aqui não afeta a conversa.
+    }
+  }, []);
+
+  const scheduleTitleRefresh = useCallback(
+    (path: string | null) => {
+      for (const timer of titleTimers.current) window.clearTimeout(timer);
+      titleTimers.current = [];
+      if (!path) return;
+      // Uma leitura curta depois do turno: se o OMP gravou um título, ele
+      // substitui o nome derivado da primeira mensagem.
+      titleTimers.current.push(
+        window.setTimeout(() => void refreshActiveTitle(path), 5_000),
+      );
+    },
+    [refreshActiveTitle],
+  );
+
+  useEffect(
+    () => () => {
+      for (const timer of titleTimers.current) window.clearTimeout(timer);
+    },
+    [],
+  );
+
   const refreshRoles = useCallback(async () => {
     if (!inTauri) return;
     try {
-      setRoles(await invoke<Record<string, string>>("omp_model_roles"));
+      setRoles(await invoke<Record<string, string>>("omp_model_roles", { slot }));
     } catch {
       // Papéis são complementares: sem eles a interface continua utilizável.
     }
   }, []);
+
+  useEffect(() => {
+    activityRef.current = activity;
+  }, [activity]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   const modelName = useMemo(() => {
     const current =
@@ -181,7 +302,7 @@ export function useOmpSession() {
     turnChanges.current = [];
   }, [cancelDeltaFrame]);
 
-  /** Fecha o turno: grava duração e arquivos alterados na resposta do turno. */
+  /** Fecha o turno: grava duração, arquivos e atividades na resposta. */
   const finishTurn = useCallback((aborted: boolean) => {
     const started = turnStartedAt.current;
     const changes = turnChanges.current;
@@ -189,11 +310,16 @@ export function useOmpSession() {
     turnChanges.current = [];
     if (started === null) return;
 
+    // Sem isso os blocos desapareceriam no instante em que o turno fecha: a
+    // conversa só mostra atividade enquanto `streaming`.
+    const activity = toolsSince(activityRef.current, started);
+
     setMessages((prev) =>
       settleTurn(prev, {
         workedMs: Date.now() - started,
         changes,
         aborted,
+        activity,
         startedAt: started,
       }),
     );
@@ -223,9 +349,21 @@ export function useOmpSession() {
         case "ready":
           setConnected(true);
           break;
-        case "sessionInfo":
+        case "sessionInfo": {
+          // Plano novo publicado pelo agente: o interrompido perde a validade.
+          const tracking = trackPlan(
+            planTrackingRef.current,
+            event.session.todos,
+          );
+          if (tracking !== planTrackingRef.current) {
+            planTrackingRef.current = tracking;
+            setPlanTracking(tracking);
+          }
+          sessionRef.current = event.session;
           setSession(event.session);
+          sessionFileRef.current = event.session.sessionFile;
           break;
+        }
         case "models":
           setModels(event.models);
           break;
@@ -256,13 +394,24 @@ export function useOmpSession() {
         }
         case "toolStart": {
           const now = Date.now();
+          // Classificação no cliente: o nome e os argumentos crus já chegam do
+          // processo; o tipo do bloco é decisão de apresentação.
+          const block = classifyTool(event.name, event.args);
+          // Âncora: a última resposta do assistente já visível. O id de render é
+          // estável, então a âncora sobrevive ao fim do turno.
+          const anchor = [...messagesRef.current]
+            .reverse()
+            .find((message) => message.role === "assistant");
           setActivity((prev) =>
             upsertActivity(prev, {
               id: event.id,
               kind: "tool",
               name: event.name,
-              label: event.label,
+              label: block.title,
               category: event.category,
+              block: block.kind,
+              target: block.target,
+              afterMessageId: anchor?.id ?? null,
               detail: event.detail,
               status: "running",
               startedAt: now,
@@ -272,20 +421,26 @@ export function useOmpSession() {
         }
         case "toolUpdate":
           setActivity((prev) =>
-            patchActivity(prev, event.id, { preview: event.preview }),
+            appendActivityOutput(prev, event.id, event.preview),
           );
           break;
         case "toolEnd":
           setActivity((prev) =>
             patchActivity(prev, event.id, {
               status: event.isError ? "error" : "done",
-              preview: event.preview || undefined,
+              // A saída final completa a que chegou em pedaços; quando não há
+              // parcial, ela é o próprio resultado.
+              output: event.preview || undefined,
               endedAt: Date.now(),
             }),
           );
           break;
         case "fileChange":
           turnChanges.current.push(event.change);
+          // O bloco da ferramenta mostra o diff junto da operação que o causou.
+          setActivity((prev) =>
+            patchActivity(prev, event.id, { change: event.change }),
+          );
           break;
         case "activity":
           pushLog({
@@ -315,11 +470,36 @@ export function useOmpSession() {
               detail: "Execução interrompida.",
               status: "warning",
             });
+            // O plano interrompido não representa mais execução: só volta a
+            // valer quando o agente publicar outro.
+            const tracking = trackTurnEnded(
+              planTrackingRef.current,
+              sessionRef.current?.todos ?? [],
+              true,
+            );
+            planTrackingRef.current = tracking;
+            setPlanTracking(tracking);
           }
+          setActivity((prev) =>
+            upsertTurnStatus(
+              prev,
+              event.status === "aborted" ? "warning" : "done",
+              Date.now(),
+            ),
+          );
           finishTurn(event.status === "aborted");
+          // Custo do dia é recalculado a cada turno encerrado (inclusive
+          // interrompido, porque o que rodou já foi cobrado).
+          setTurnCount((count) => count + 1);
           // A conversa acabou de ser gravada: a lista do histórico muda de
           // título, posição e, na primeira mensagem, passa a existir.
           void refreshSessions();
+          // O título é gerado depois: busca de novo sem custo de rede.
+          scheduleTitleRefresh(sessionFileRef.current);
+          // Primeiro turno: pede um título ao modelo, em segundo plano.
+          if (sessionFileRef.current && firstMessageRef.current) {
+            void requestTitle(sessionFileRef.current, firstMessageRef.current);
+          }
           break;
         }
         case "exited":
@@ -329,6 +509,7 @@ export function useOmpSession() {
           cancelDeltaFrame();
           liveId.current = null;
           setMessages((prev) => interruptStreaming(prev));
+          setActivity((prev) => upsertTurnStatus(prev, "error", Date.now()));
           finishTurn(true);
           pushLog({
             name: "omp",
@@ -349,7 +530,15 @@ export function useOmpSession() {
           break;
       }
     },
-    [cancelDeltaFrame, finishTurn, flushDeltas, pushLog, refreshSessions],
+    [
+      cancelDeltaFrame,
+      finishTurn,
+      flushDeltas,
+      pushLog,
+      refreshSessions,
+      requestTitle,
+      scheduleTitleRefresh,
+    ],
   );
 
   useEffect(() => {
@@ -367,19 +556,19 @@ export function useOmpSession() {
 
     // O OMP sobe junto com o aplicativo: se o evento `ready` chegar antes de a
     // interface montar, buscamos o estado atual para não ficar sem dados.
-    invoke<boolean>("omp_is_running")
+    invoke<boolean>("omp_is_running", { slot })
       .then(async (running) => {
         if (!running) return;
         setConnected(true);
         setPhase((current) => (current === "stopped" ? "ready" : current));
-        await invoke("omp_refresh_state").catch(() => undefined);
-        await invoke("omp_models").catch(() => undefined);
+        await invoke("omp_refresh_state", { slot }).catch(() => undefined);
+        await invoke("omp_models", { slot }).catch(() => undefined);
       })
       .catch(() => undefined);
 
     let unlisten: UnlistenFn | undefined;
     let disposed = false;
-    listen<OmpEvent>(EVENT_NAME, (event) => handleEvent(event.payload)).then(
+    listen<OmpEvent>(CHANNELS[slot], (event) => handleEvent(event.payload)).then(
       (fn) => {
         if (disposed) fn();
         else unlisten = fn;
@@ -397,7 +586,7 @@ export function useOmpSession() {
     setError(null);
     setPhase("starting");
     try {
-      const result = await invoke<Launch>("omp_start", { autoApprove });
+      const result = await invoke<Launch>("omp_start", { autoApprove, slot });
       setLaunch(result);
       setConnected(true);
       if (result.note) {
@@ -414,10 +603,10 @@ export function useOmpSession() {
   }, [autoApprove, pushLog]);
 
   const send = useCallback(
-    async (text: string) => {
+    async (text: string, images: ImageAttachment[] = []) => {
       const trimmed = text.trim();
       // Envio duplicado (Enter repetido, atalho) abriria dois turnos no OMP.
-      if (!trimmed || !inTauri || busy.current) return;
+      if ((!trimmed && images.length === 0) || !inTauri || busy.current) return;
       busy.current = true;
       setError(null);
       setSending(true);
@@ -428,6 +617,10 @@ export function useOmpSession() {
         }
         pendingModel.current = modelName;
         const startedAt = Date.now();
+        if (!firstMessageRef.current) firstMessageRef.current = trimmed;
+        setActivity((prev) =>
+          upsertTurnStatus(prev, "running", startedAt),
+        );
         turnStartedAt.current = startedAt;
         turnChanges.current = [];
         const live = `live-${++seq.current}`;
@@ -439,12 +632,20 @@ export function useOmpSession() {
               id: `user-${++seq.current}`,
               role: "user",
               text: trimmed,
+              images: images.length > 0 ? images : undefined,
               at: startedAt,
             },
             createLiveMessage(live, modelName, startedAt),
           ),
         );
-        await invoke("omp_send", { message: trimmed });
+        await invoke("omp_send", {
+          slot,
+          message: trimmed,
+          images: images.map((image) => ({
+            data: image.data,
+            mimeType: image.mimeType,
+          })),
+        });
       } catch (reason) {
         const message = errorText(reason);
         setError(message);
@@ -465,12 +666,13 @@ export function useOmpSession() {
       setError(null);
       try {
         await invoke("omp_set_model", {
+          slot,
           provider,
           modelId,
           thinkingLevel: null,
           role: null,
         });
-        await invoke("omp_refresh_state");
+        await invoke("omp_refresh_state", { slot });
       } catch (reason) {
         const message = errorText(reason);
         setError(message);
@@ -490,7 +692,7 @@ export function useOmpSession() {
       if (!inTauri) return;
       setError(null);
       try {
-        await invoke("omp_set_model_role", { role, model });
+        await invoke("omp_set_model_role", { role, model, slot });
         await refreshRoles();
       } catch (reason) {
         const message = errorText(reason);
@@ -507,12 +709,13 @@ export function useOmpSession() {
       setError(null);
       try {
         await invoke("omp_set_thinking_level", {
+          slot,
           level,
           provider: provider ?? null,
           modelId: modelId ?? null,
         });
-        await invoke("omp_refresh_state");
-        await invoke("omp_model_catalog").catch(() => undefined);
+        await invoke("omp_refresh_state", { slot });
+        await invoke("omp_model_catalog", { slot }).catch(() => undefined);
       } catch (reason) {
         const message = errorText(reason);
         setError(message);
@@ -556,8 +759,8 @@ export function useOmpSession() {
           thinkingLevel: level,
           role,
         });
-        await invoke("omp_refresh_state");
-        await invoke("omp_model_catalog").catch(() => undefined);
+        await invoke("omp_refresh_state", { slot });
+        await invoke("omp_model_catalog", { slot }).catch(() => undefined);
       } catch (reason) {
         const message = errorText(reason);
         setError(message);
@@ -570,7 +773,7 @@ export function useOmpSession() {
   const abort = useCallback(async () => {
     if (!inTauri) return;
     try {
-      await invoke("omp_abort");
+      await invoke("omp_abort", { slot });
     } catch (reason) {
       setError(errorText(reason));
     }
@@ -579,12 +782,16 @@ export function useOmpSession() {
   const newSession = useCallback(async () => {
     if (!inTauri) return;
     try {
-      await invoke("omp_new_session");
+      await invoke("omp_new_session", { slot });
       resetTurn();
       setMessages([]);
       setActivity([]);
       setSession(null);
-      await invoke("omp_refresh_state");
+      sessionRef.current = null;
+      planTrackingRef.current = NO_PLAN_TRACKING;
+      setPlanTracking(NO_PLAN_TRACKING);
+      firstMessageRef.current = null;
+      await invoke("omp_refresh_state", { slot });
       await refreshSessions();
     } catch (reason) {
       setError(errorText(reason));
@@ -607,31 +814,28 @@ export function useOmpSession() {
         });
 
         resetTurn();
+        // Conversa reaberta: o título já existe (ou será gerado a partir da
+        // primeira mensagem dela).
+        firstMessageRef.current =
+          history.messages.find((message) => message.role === "user")?.text ??
+          null;
         setMessages(
-          history.messages.map((message, index) => ({
-            id: `history-${message.id}-${index}`,
-            role: message.role === "user" ? "user" : "assistant",
-            text: message.text,
-            thinking: message.thinking,
-            model:
-              message.role === "user"
-                ? null
-                : modelLabelFor(models, message.provider, message.model),
-            streaming: false,
-            at: message.at ? Date.parse(message.at) || Date.now() : Date.now(),
-          })),
+          historyMessages(history.messages, (provider, model) =>
+            modelLabelFor(models, provider, model),
+          ),
         );
         setActivity([]);
 
         const launch = await invoke<Launch>("omp_resume", {
+          slot,
           path: history.path,
           cwd: history.cwd,
           autoApprove,
         });
         setLaunch(launch);
         setConnected(true);
-        await invoke("omp_refresh_state").catch(() => undefined);
-        await invoke("omp_models").catch(() => undefined);
+        await invoke("omp_refresh_state", { slot }).catch(() => undefined);
+        await invoke("omp_models", { slot }).catch(() => undefined);
         await refreshSessions();
       } catch (reason) {
         const message = errorText(reason);
@@ -647,7 +851,7 @@ export function useOmpSession() {
   const stop = useCallback(async () => {
     if (!inTauri) return;
     try {
-      await invoke("omp_stop");
+      await invoke("omp_stop", { slot });
       setConnected(false);
       setPhase("stopped");
     } catch (reason) {
@@ -664,6 +868,9 @@ export function useOmpSession() {
     // A sessão anterior continua no disco, mas deixa de ser a ativa: o novo
     // processo abre outra, no diretório do projeto escolhido.
     setSession(null);
+    sessionRef.current = null;
+    planTrackingRef.current = NO_PLAN_TRACKING;
+    setPlanTracking(NO_PLAN_TRACKING);
     await start();
   }, [resetTurn, start, stop]);
 
@@ -685,6 +892,10 @@ export function useOmpSession() {
     setAutoApprove,
     error,
     sending,
+    /** Quantos turnos terminaram nesta sessão. */
+    turnCount,
+    /** Plano restante de um turno interrompido: não está mais em execução. */
+    planStale: planIsStale(planTracking),
     sessions,
     resuming,
     start,

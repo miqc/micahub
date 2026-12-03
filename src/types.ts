@@ -55,6 +55,19 @@ export type ModelEntry = {
   current: boolean;
 };
 
+/** Tarefa do plano do agente. */
+export type TodoTask = {
+  content: string;
+  /** `pending`, `in_progress` ou `completed`. */
+  status: string;
+};
+
+/** Fase do plano: agrupa tarefas relacionadas. */
+export type TodoPhase = {
+  name: string;
+  tasks: TodoTask[];
+};
+
 export type SessionInfo = {
   sessionId: string | null;
   sessionFile: string | null;
@@ -68,6 +81,8 @@ export type SessionInfo = {
   thinkingLevel: string | null;
   /** Níveis aceitos pelo modelo atual. */
   thinkingLevels: string[];
+  /** Plano de tarefas do agente, quando existe. */
+  todos: TodoPhase[];
 };
 
 export type OmpEvent =
@@ -97,7 +112,7 @@ export type OmpEvent =
       isError: boolean;
       preview: string;
     }
-  | { type: "fileChange"; change: FileChange }
+  | { type: "fileChange"; id: string; change: FileChange }
   | { type: "activity"; level: string; source: string; message: string }
   | { type: "promptResult"; status: string; sessionSettled: boolean }
   | { type: "exited"; code: number | null }
@@ -153,8 +168,21 @@ export type SessionHistory = {
   messages: SessionHistoryMessage[];
 };
 
+/** Imagem anexada a uma mensagem: base64 + MIME, como o OMP espera. */
+export type ImageAttachment = {
+  data: string;
+  mimeType: string;
+  /** Nome do arquivo, só para exibir o anexo no chat. */
+  name: string;
+};
+
 export type ChatMessage = {
   id: string;
+  /**
+   * Id da mensagem no OMP (`messageId`). O `id` acima é a identidade de render
+   * e nunca muda, para a bolha não remontar quando chega o `message_end`.
+   */
+  sourceId?: string | null;
   role: "user" | "assistant";
   text: string;
   thinking?: string;
@@ -168,6 +196,10 @@ export type ChatMessage = {
   workedMs?: number;
   /** Arquivos criados/alterados/removidos no turno. */
   fileChanges?: FileChange[];
+  /** Atividades executadas no turno, congeladas quando ele termina. */
+  turnActivity?: ActivityEntry[];
+  /** Imagens enviadas junto da mensagem. */
+  images?: ImageAttachment[];
   at: number;
 };
 
@@ -180,17 +212,103 @@ export type ToolCategory =
   | "agent"
   | "other";
 
+/** Tipo do bloco de atividade mostrado na interface. */
+export type ActivityBlockKind =
+  | "command"
+  | "code"
+  | "tool"
+  | "build"
+  | "file"
+  | "status";
+
 export type ActivityEntry = {
   id: string;
-  kind: "tool" | "log";
+  kind: "tool" | "log" | "status";
   name: string;
   /** Rótulo legível; ausente em logs. */
   label?: string;
   category?: ToolCategory;
+  /** Classificação do bloco, derivada do nome e dos argumentos da ferramenta. */
+  block?: ActivityBlockKind;
+  /** Alvo da operação: comando, caminho ou consulta. */
+  target?: string;
+  /** Saída acumulada (parcial durante a execução, final ao concluir). */
+  output?: string;
+  /**
+   * Mensagem do assistente que estava em cena quando a atividade começou. É o
+   * que garante a ordem cronológica: o bloco aparece logo depois dela, antes do
+   * texto seguinte.
+   */
+  afterMessageId?: string | null;
+  /** Mudança de arquivo associada à chamada, quando houve. */
+  change?: FileChange;
   detail?: string;
   preview?: string;
   level?: string;
   status: "running" | "done" | "error" | "info" | "warning";
   startedAt: number;
   endedAt?: number;
+};
+
+/** Situação da chave de um provedor configurado. */
+export type ProviderStatus = {
+  provider: string;
+  configured: boolean;
+  email: string | null;
+  /** Saldo em USDC, como string decimal vinda da API. */
+  balance: string | null;
+  /** A chave está gravada, mas a API recusou (rede, chave revogada). */
+  problem: string | null;
+};
+
+export type InferHubAccount = {
+  email: string | null;
+  displayName: string | null;
+  status: string | null;
+  balance: string;
+  fiatPending: string;
+  publisherEarnings: string;
+  roles: string[];
+};
+
+/** Linha de consumo do InferHub (por modelo ou por provedor). */
+export type InferHubUsageRow = {
+  label: string;
+  key: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cost: number;
+  /** Quanto teria custado no preço oficial, menos o cobrado. */
+  saved: number;
+};
+
+export type InferHubReport = {
+  range: string;
+  from: string | null;
+  to: string | null;
+  models: InferHubUsageRow[];
+  providers: InferHubUsageRow[];
+  total: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cost: number;
+    saved: number;
+  };
+  account: InferHubAccount;
+};
+
+/** Custo de hoje de um modelo, como o chat mostra. */
+export type ModelDaily = {
+  /** Identificador como o OMP reporta (`cb/deepseek-v4.1-flash-sg`). */
+  model: string;
+  label: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cost: number;
+  saved: number;
+  /** Custo de todos os modelos hoje, para dar contexto. */
+  dayCost: number;
 };
