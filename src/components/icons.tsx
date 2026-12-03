@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowUp,
   Braces,
+  Paperclip,
   Check,
   ChevronDown,
   ChevronRight,
@@ -18,9 +19,12 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings2,
   Sparkles,
   Square,
   SquareTerminal,
+  ChartColumn,
+  Columns2,
   TriangleExclamationPoint,
   Wrench,
   X,
@@ -53,6 +57,7 @@ const ICONS: Record<string, LucideIcon> = {
   close: X,
   bolt: Zap,
   code: Braces,
+  attach: Paperclip,
   layers: Layers,
   warning: TriangleExclamationPoint,
   dot: Circle,
@@ -60,6 +65,9 @@ const ICONS: Record<string, LucideIcon> = {
   spinner: LoaderCircle,
   "panel-close": PanelRightClose,
   "panel-open": PanelRightOpen,
+  usage: ChartColumn,
+  settings: Settings2,
+  split: Columns2,
 };
 
 export type IconName = keyof typeof ICONS;

@@ -43,32 +43,37 @@ function HistoryRow({
   item,
   active,
   busy,
+  background,
+  backgroundBusy,
   disabled,
   index,
   onClick,
+  onOpenBeside,
 }: {
   item: SessionSummary;
   active: boolean;
   busy: boolean;
+  /** Rodando no painel ao lado, fora da vista. */
+  background: boolean;
+  /** A sessão ao lado está executando agora (não só aberta). */
+  backgroundBusy: boolean;
   disabled: boolean;
   index: number;
   onClick: () => void;
+  onOpenBeside: () => void;
 }) {
   const cwd = item.cwd ? basename(item.cwd) : null;
 
   return (
-    <motion.button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
+    <motion.div
       title={`${item.title}${item.cwd ? `\n${item.cwd}` : ""}`}
       initial={{ opacity: 0, y: 4 }}
       animate={{ opacity: 1, y: 0 }}
       transition={staggerItem(index)}
       whileHover={disabled ? undefined : { x: 1 }}
-      className={`group relative flex w-full flex-col gap-1 rounded-[10px] py-2 pl-3 pr-2.5 text-left transition-colors disabled:cursor-default disabled:opacity-50 ${
+      className={`group relative rounded-[10px] transition-colors ${
         active ? "bg-white/[0.055]" : "hover:bg-white/[0.035]"
-      }`}
+      } ${disabled ? "opacity-50" : ""}`}
     >
       {/* Indicador único: ao trocar de conversa ele desliza, em vez de piscar. */}
       {active ? (
@@ -79,6 +84,12 @@ function HistoryRow({
         />
       ) : null}
 
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={disabled}
+        className="flex w-full flex-col gap-1 py-2 pl-3 pr-2.5 text-left disabled:cursor-default"
+      >
       <span className="flex items-baseline gap-2">
         <span
           className={`min-w-0 flex-1 truncate text-[12.5px] leading-4 ${
@@ -89,12 +100,30 @@ function HistoryRow({
         >
           {item.title}
         </span>
-        {busy ? (
-          <Icon
-            name="spinner"
-            size={11}
-            className="shrink-0 animate-spin-slow text-accent"
-          />
+        {busy || background ? (
+          <span
+            className="flex shrink-0 items-center gap-1"
+            title={
+              busy || backgroundBusy
+                ? "Executando"
+                : "Aberta no painel ao lado"
+            }
+          >
+            <Icon
+              name="spinner"
+              size={11}
+              className={`shrink-0 ${
+                busy || backgroundBusy
+                  ? "animate-spin-slow text-accent"
+                  : "text-accent/40"
+              }`}
+            />
+            {background ? (
+              <span className="text-[9px] uppercase tracking-wide text-accent/60">
+                lado
+              </span>
+            ) : null}
+          </span>
         ) : (
           <span
             className={`shrink-0 text-[10px] tabular-nums ${
@@ -112,7 +141,20 @@ function HistoryRow({
           <span className="truncate">{cwd}</span>
         </span>
       ) : null}
-    </motion.button>
+      </button>
+
+      {/* Abrir ao lado: mesma conversa em painel próprio, sem trocar a ativa. */}
+      <button
+        type="button"
+        onClick={onOpenBeside}
+        disabled={disabled}
+        aria-label={`Abrir "${item.title}" ao lado`}
+        title="Abrir ao lado"
+        className="absolute right-1 top-1.5 flex h-5 w-5 items-center justify-center rounded text-mist-500 opacity-0 transition-all hover:bg-white/[0.08] hover:text-mist-100 focus-visible:opacity-100 group-hover:opacity-100 disabled:hidden"
+      >
+        <Icon name="split" size={11} />
+      </button>
+    </motion.div>
   );
 }
 
@@ -127,6 +169,9 @@ export function Sidebar({
   resuming,
   onNewSession,
   onOpenSession,
+  onOpenBeside,
+  backgroundPath,
+  backgroundBusy,
 }: {
   connected: boolean;
   open: boolean;
@@ -139,6 +184,11 @@ export function Sidebar({
   resuming: string | null;
   onNewSession: () => void;
   onOpenSession: (summary: SessionSummary) => void;
+  /** Abre a conversa em painel ao lado, sem torná-la a sessão ativa. */
+  onOpenBeside: (summary: SessionSummary) => void;
+  /** Conversa rodando na sessão secundária (painel ao lado, mesmo fechado). */
+  backgroundPath: string | null;
+  backgroundBusy: boolean;
 }) {
   const [query, setQuery] = useState("");
   const reduce = useReducedMotion();
@@ -274,8 +324,14 @@ export function Sidebar({
                           index={rowIndex++}
                           active={samePath(activePath, item.path)}
                           busy={resuming === item.path}
+                background={
+                  !samePath(item.path, activePath) &&
+                  samePath(item.path, backgroundPath)
+                }
+                backgroundBusy={backgroundBusy}
                           disabled={Boolean(resuming)}
                           onClick={() => onOpenSession(item)}
+                onOpenBeside={() => onOpenBeside(item)}
                         />
                       ))}
                     </div>

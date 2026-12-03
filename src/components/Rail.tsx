@@ -54,6 +54,13 @@ export function Rail({
   onToggleActivity,
   onNewSession,
   onStart,
+  usageOpen,
+  onOpenUsage,
+  settingsOpen,
+  onOpenSettings,
+  splitOpen,
+  splitAvailable,
+  onToggleSplit,
 }: {
   phase: RunStatus;
   connected: boolean;
@@ -62,6 +69,15 @@ export function Rail({
   onToggleActivity: () => void;
   onNewSession: () => void;
   onStart: () => void;
+  usageOpen: boolean;
+  onOpenUsage: () => void;
+  settingsOpen: boolean;
+  onOpenSettings: () => void;
+  /** Painel ao lado visível agora. */
+  splitOpen: boolean;
+  /** Existe uma segunda sessão viva para reabrir. */
+  splitAvailable: boolean;
+  onToggleSplit: () => void;
 }) {
   return (
     <nav className="flex w-[52px] shrink-0 flex-col items-center gap-1 border-r border-white/[0.05] bg-ink-950 py-2.5">
@@ -69,7 +85,11 @@ export function Rail({
         <span className="h-2.5 w-2.5 rotate-45 rounded-[2.5px] bg-accent" />
       </span>
 
-      <RailButton label="Conversa" active>
+      <RailButton
+        label="Conversa"
+        active={!usageOpen && !settingsOpen}
+        onClick={usageOpen ? onOpenUsage : settingsOpen ? onOpenSettings : undefined}
+      >
         <Icon name="chat" size={16} />
       </RailButton>
 
@@ -90,6 +110,23 @@ export function Rail({
       </RailButton>
 
       <RailButton
+        label="Uso por modelo"
+        active={usageOpen}
+        onClick={onOpenUsage}
+      >
+        <Icon name="usage" size={16} />
+      </RailButton>
+
+      <RailButton
+        label={splitOpen ? "Fechar painel ao lado" : "Reabrir painel ao lado"}
+        active={splitOpen}
+        onClick={onToggleSplit}
+        disabled={!splitAvailable && !splitOpen}
+      >
+        <Icon name="split" size={16} />
+      </RailButton>
+
+      <RailButton
         label="Nova sessão"
         onClick={onNewSession}
         disabled={!connected}
@@ -98,6 +135,14 @@ export function Rail({
       </RailButton>
 
       <div className="mt-auto flex flex-col items-center gap-1">
+        <RailButton
+          label="Configurações"
+          active={settingsOpen}
+          onClick={onOpenSettings}
+        >
+          <Icon name="settings" size={16} />
+        </RailButton>
+
         {connected ? null : (
           <RailButton
             label="Iniciar o OMP"
