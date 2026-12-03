@@ -1,4 +1,5 @@
 import type { ActivityEntry, ToolCategory } from "../types";
+import { mergeOutput } from "./activity-blocks.ts";
 
 /**
  * Lista de atividade do agente.
@@ -55,6 +56,57 @@ export function patchActivity(
     return { ...entry, ...patch };
   });
   return changed ? next : entries;
+}
+
+/** Acrescenta saída incremental ao bloco, mantendo a ordem cronológica. */
+export function appendActivityOutput(
+  entries: ActivityEntry[],
+  id: string,
+  chunk: string,
+): ActivityEntry[] {
+  if (!chunk) return entries;
+  let changed = false;
+  const next = entries.map((entry) => {
+    if (entry.id !== id) return entry;
+    changed = true;
+    return { ...entry, output: mergeOutput(entry.output ?? "", chunk) };
+  });
+  return changed ? next : entries;
+}
+
+/**
+ * Bloco de estado do agente. É único por sessão e atualizado no lugar: um
+ * turno novo não cria uma pilha de "executando" no painel.
+ */
+export function upsertTurnStatus(
+  entries: ActivityEntry[],
+  status: ActivityEntry["status"],
+  startedAt: number,
+  endedAt?: number,
+): ActivityEntry[] {
+  const id = "turn-status";
+  const previous = entries.find((entry) => entry.id === id);
+  const entry: ActivityEntry = {
+    id,
+    kind: "status",
+    name: "agent",
+    label: "Agente",
+    block: "status",
+    status,
+    // Um turno novo recomeça a contagem; atualizações preservam o início.
+    startedAt:
+      status === "running" ? startedAt : (previous?.startedAt ?? startedAt),
+    endedAt: status === "running" ? undefined : (endedAt ?? Date.now()),
+  };
+  return upsertActivity(entries, entry);
+}
+
+/**
+ * A ferramenta `todo` não vira bloco: o plano tem painel próprio na lateral.
+ * Filtrar aqui evita que a chamada apareça duplicada.
+ */
+export function withoutTodoBlocks(entries: ActivityEntry[]): ActivityEntry[] {
+  return entries.filter((entry) => entry.name !== "todo");
 }
 
 /** Ferramentas iniciadas a partir de um instante (as do turno corrente). */

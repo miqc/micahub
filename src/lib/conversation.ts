@@ -1,4 +1,10 @@
-import type { AssistantMessage, ChatMessage, FileChange } from "../types";
+import type {
+  ActivityEntry,
+  AssistantMessage,
+  ChatMessage,
+  FileChange,
+  SessionHistoryMessage,
+} from "../types";
 
 /**
  * Operações puras sobre a conversa.
@@ -14,6 +20,8 @@ export type TurnSummary = {
   workedMs?: number;
   changes?: FileChange[];
   aborted?: boolean;
+  /** Blocos de atividade do turno: ficam na mensagem depois de concluída. */
+  activity?: ActivityEntry[];
   /** Início do turno: só a resposta nascida depois dele recebe o resumo. */
   startedAt?: number | null;
 };
@@ -85,14 +93,23 @@ export function finalizeLive(
   model: string | null,
   at: number,
 ): ChatMessage[] {
-  const withoutLive = liveId
-    ? messages.filter((message) => message.id !== liveId)
-    : messages;
+  // Substitui no lugar: mover a bolha para o fim reordenaria a conversa quando
+  // outro evento já tivesse acrescentado uma mensagem depois dela.
+  const liveIndex = liveId
+    ? messages.findIndex((message) => message.id === liveId)
+    : -1;
+  const withoutLive =
+    liveIndex === -1
+      ? messages
+      : messages.filter((_, index) => index !== liveIndex);
 
   if (!final.text && !final.thinking) return withoutLive;
 
+  // O id de render é o da bolha ao vivo: manter a mesma chave evita
+  // desmontar o componente (e perder o estado do raciocínio aberto).
   const entry: ChatMessage = {
-    id: final.messageId || liveId || `msg-${at}`,
+    id: liveId ?? final.messageId ?? `msg-${at}`,
+    sourceId: final.messageId,
     role: "assistant",
     text: final.text,
     thinking: final.thinking,
@@ -103,11 +120,27 @@ export function finalizeLive(
     at,
   };
 
-  const existing = withoutLive.findIndex((message) => message.id === entry.id);
-  if (existing === -1) return [...withoutLive, entry];
+  // Reemissão da mesma mensagem do OMP: casa pelo `sourceId`, não pelo id de
+  // render, que agora é o da bolha ao vivo.
+  const existing = withoutLive.findIndex(
+    (message) =>
+      message.id === entry.id ||
+      (entry.sourceId != null && message.sourceId === entry.sourceId),
+  );
+
+  // Reemissão do OMP: atualiza a mensagem já presente, sem mudar de posição.
+  if (existing !== -1) {
+    const next = withoutLive.slice();
+    next[existing] = { ...next[existing], ...entry };
+    return next;
+  }
+
+  // Sem `liveId` a mensagem é nova (chegou depois de a bolha ser descartada):
+  // aí sim entra no fim.
+  if (liveIndex === -1) return [...withoutLive, entry];
 
   const next = withoutLive.slice();
-  next[existing] = { ...next[existing], ...entry };
+  next.splice(liveIndex, 0, entry);
   return next;
 }
 
@@ -165,6 +198,10 @@ export function settleTurn(
         ? summary.changes
         : message.fileChanges,
     aborted: summary.aborted || message.aborted,
+    turnActivity:
+      summary.activity && summary.activity.length > 0
+        ? summary.activity
+        : message.turnActivity,
   };
   return next;
 }
@@ -220,3 +257,30 @@ export function mergeChanges(changes: FileChange[]): FileChange[] {
   return [...files.values()];
 }
 
+
+/**
+ * Conversa salva → mensagens de tela.
+ *
+ * Usado ao reabrir uma sessão no painel principal e ao mostrar uma conversa
+ * ao lado (somente leitura). `labelFor` resolve o nome amigável do modelo;
+ * sem ele, o identificador cru serve.
+ */
+export function historyMessages(
+  messages: SessionHistoryMessage[],
+  labelFor?: (provider: string | null, model: string | null) => string | null,
+): ChatMessage[] {
+  return messages.map((message, index) => {
+    const assistant = message.role !== "user";
+    return {
+      id: `history-${message.id}-${index}`,
+      role: assistant ? "assistant" : "user",
+      text: message.text,
+      thinking: message.thinking,
+      model: assistant
+        ? (labelFor?.(message.provider, message.model) ?? message.model)
+        : null,
+      streaming: false,
+      at: message.at ? Date.parse(message.at) || Date.now() : Date.now(),
+    };
+  });
+}

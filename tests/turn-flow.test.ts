@@ -108,7 +108,8 @@ test("turno completo: deltas, ferramenta, mensagem final e resumo", () => {
 
   assert.equal(sim.messages.length, 2);
   const answer = sim.messages[1];
-  assert.equal(answer.id, "msg-final");
+  assert.equal(answer.id, liveId);
+  assert.equal(answer.sourceId, "msg-final");
   assert.equal(answer.text, "Build concluído.");
   assert.equal(answer.streaming, false);
   assert.equal(answer.workedMs, 1_500);
@@ -192,10 +193,142 @@ test("dois turnos seguidos não misturam resumo nem duplicam mensagens", () => {
   );
   sim.messages = settleTurn(sim.messages, { workedMs: 400, startedAt: 2_000 });
 
+  // Ids de render são os das bolhas ao vivo; o id do OMP fica em `sourceId`.
   assert.deepEqual(
-    sim.messages.map((message) => message.id),
+    sim.messages.map((message) => message.sourceId ?? message.id),
     ["user-1000", "m-1", "user-2000", "m-2"],
   );
   assert.equal(sim.messages[1].workedMs, 500);
   assert.equal(sim.messages[3].workedMs, 400);
+});
+
+test("atividades do turno ficam na mensagem depois de concluída", () => {
+  let sim: Sim = { messages: [], activity: [], changes: [] };
+  sim = startTurn(sim, "rode o build", 1_000);
+  sim = toolStart(sim, "call-1", 1_200);
+  sim.activity = patchActivity(sim.activity, "call-1", {
+    status: "done",
+    endedAt: 1_900,
+  });
+
+  const liveId = sim.messages[1].id;
+  sim.messages = finalizeLive(
+    sim.messages,
+    liveId,
+    {
+      messageId: "m-1",
+      text: "pronto",
+      thinking: "vou rodar",
+      toolCalls: [],
+      stopReason: "stop",
+      usage: null,
+    },
+    "modelo-mock",
+    2_000,
+  );
+
+  // O turno fecha com o retrato das atividades; a interface deixa de precisar
+  // do estado ao vivo para mostrar os blocos.
+  const turnActivity = toolsSince(sim.activity, 1_000);
+  assert.equal(turnActivity.length, 1);
+
+  sim.messages = settleTurn(sim.messages, {
+    workedMs: 1_000,
+    startedAt: 1_000,
+    activity: turnActivity,
+  });
+
+  const answer = sim.messages[1];
+  assert.equal(answer.streaming, false);
+  assert.equal(answer.turnActivity?.length, 1);
+  assert.equal(answer.turnActivity?.[0].status, "done");
+  assert.equal(answer.turnActivity?.[0].label, "Executar comando");
+});
+
+test("turno sem ferramentas não carrega lista vazia", () => {
+  let sim: Sim = { messages: [], activity: [], changes: [] };
+  sim = startTurn(sim, "só conversa", 1_000);
+  sim.messages = finalizeLive(
+    sim.messages,
+    sim.messages[1].id,
+    {
+      messageId: "m-2",
+      text: "ok",
+      thinking: "",
+      toolCalls: [],
+      stopReason: "stop",
+      usage: null,
+    },
+    "modelo-mock",
+    1_500,
+  );
+  sim.messages = settleTurn(sim.messages, {
+    workedMs: 500,
+    startedAt: 1_000,
+    activity: toolsSince(sim.activity, 1_000),
+  });
+  assert.equal(sim.messages[1].turnActivity, undefined);
+});
+
+test("mensagem finalizada mantém a posição na conversa", () => {
+  // O OMP fecha a mensagem e só depois vêm as ferramentas; se a bolha fosse
+  // movida para o fim, a ordem cronológica se perderia.
+  let messages: ChatMessage[] = [
+    { id: "u1", role: "user", text: "oi", at: 1 },
+    { ...createLiveMessage("live-1", "modelo", 2) },
+    { id: "a-depois", role: "assistant", text: "chegou antes", streaming: false, at: 3 },
+  ];
+  messages = finalizeLive(
+    messages,
+    "live-1",
+    {
+      messageId: "m-1",
+      text: "primeira",
+      thinking: "",
+      toolCalls: [],
+      stopReason: "stop",
+      usage: null,
+    },
+    "modelo",
+    4,
+  );
+  assert.deepEqual(
+    messages.map((message) => message.id),
+    ["u1", "live-1", "a-depois"],
+  );
+  assert.equal(messages[1].text, "primeira");
+});
+
+test("blocos ficam ancorados na mensagem em que começaram", () => {
+  const entry = {
+    id: "call-1",
+    kind: "tool" as const,
+    name: "bash",
+    label: "Comando",
+    block: "command" as const,
+    target: "ls",
+    status: "done" as const,
+    startedAt: 1_000,
+    endedAt: 1_500,
+    afterMessageId: "live-1",
+  };
+  let messages: ChatMessage[] = [
+    { id: "u1", role: "user", text: "oi", at: 1_000 },
+    { ...createLiveMessage("live-1", "modelo", 1_100) },
+    { id: "final", role: "assistant", text: "pronto", streaming: false, at: 1_200 },
+  ];
+  messages = settleTurn(messages, {
+    workedMs: 500,
+    startedAt: 1_000,
+    activity: [entry],
+  });
+
+  // O turno guarda as atividades na última resposta, mas cada uma mantém a
+  // âncora da mensagem em que começou — é o que a interface usa para exibir
+  // cada bloco logo depois da mensagem certa.
+  const stored = messages[2].turnActivity;
+  assert.equal(stored?.length, 1);
+  assert.equal(stored?.[0].afterMessageId, "live-1");
+  // A resposta final continua sendo a última coisa da conversa.
+  assert.equal(messages[messages.length - 1].text, "pronto");
 });

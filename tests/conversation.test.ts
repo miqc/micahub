@@ -88,10 +88,13 @@ test("lote vazio não mexe na conversa", () => {
   assert.equal(applyDeltas(messages, "live-1", [], null, 0), messages);
 });
 
-test("mensagem final substitui a bolha ao vivo", () => {
+test("mensagem final substitui a bolha ao vivo sem trocar a chave de render", () => {
   const messages = finalizeLive([live()], "live-1", final(), "modelo", 2_000);
   assert.equal(messages.length, 1);
-  assert.equal(messages[0].id, "m1");
+  // O id de render continua o da bolha ao vivo: manter a chave evita remontar
+  // o componente (e perder o estado do raciocínio aberto).
+  assert.equal(messages[0].id, "live-1");
+  assert.equal(messages[0].sourceId, "m1");
   assert.equal(messages[0].streaming, false);
   assert.equal(messages[0].text, "pronto");
 });
