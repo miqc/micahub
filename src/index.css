@@ -116,6 +116,16 @@
 }
 
 @layer utilities {
+  /*
+   * Fórmula longa não pode empurrar o layout: em painel estreito (modo
+   * dividido) ela rola dentro do próprio bloco, como no GitHub.
+   */
+  .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 2px;
+  }
+
   .drag-region {
     -webkit-app-region: drag;
   }
@@ -150,4 +160,69 @@
       transparent 100%
     );
   }
+}
+
+/* Realce de sintaxe dos blocos de código (highlight.js), na paleta do tema.
+   Verde da marca para palavras reservadas, âmbar para strings, azul para
+   tipos e funções, cinza para comentários. */
+.md-code .hljs-comment,
+.md-code .hljs-quote {
+  color: #6b6861;
+  font-style: italic;
+}
+
+.md-code .hljs-keyword,
+.md-code .hljs-selector-tag,
+.md-code .hljs-literal,
+.md-code .hljs-doctag,
+.md-code .hljs-meta .hljs-keyword {
+  color: #8ff3bc;
+}
+
+.md-code .hljs-string,
+.md-code .hljs-regexp,
+.md-code .hljs-addition,
+.md-code .hljs-attribute {
+  color: #e5c07b;
+}
+
+.md-code .hljs-number,
+.md-code .hljs-symbol,
+.md-code .hljs-bullet,
+.md-code .hljs-variable.constant_ {
+  color: #d9a06b;
+}
+
+.md-code .hljs-title,
+.md-code .hljs-title.function_,
+.md-code .hljs-title.class_,
+.md-code .hljs-type,
+.md-code .hljs-built_in {
+  color: #8fc7e8;
+}
+
+.md-code .hljs-attr,
+.md-code .hljs-property,
+.md-code .hljs-name,
+.md-code .hljs-selector-id,
+.md-code .hljs-selector-class {
+  color: #b8d4a8;
+}
+
+.md-code .hljs-operator,
+.md-code .hljs-punctuation,
+.md-code .hljs-meta {
+  color: #b5b2aa;
+}
+
+.md-code .hljs-deletion {
+  color: #f87171;
+}
+
+.md-code .hljs-emphasis {
+  font-style: italic;
+}
+
+.md-code .hljs-strong {
+  font-weight: 600;
 }
