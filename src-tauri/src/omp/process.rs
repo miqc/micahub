@@ -1045,14 +1045,14 @@ mod tests {
 
     #[test]
     fn mesma_conversa_reaproveita_o_processo() {
-        let current = Path::new(r"C:\Users\Pichau\.omp\agent\sessions\--p--\a.jsonl");
+        let current = Path::new(r"C:\Users\voce\.omp\agent\sessions\--p--\a.jsonl");
         // Mesmo arquivo com outra caixa e outro separador: é a mesma sessão.
-        let requested = Path::new("c:/users/pichau/.omp/agent/sessions/--p--/A.jsonl");
+        let requested = Path::new("c:/users/voce/.omp/agent/sessions/--p--/A.jsonl");
         assert!(resume_reuses_process(current, requested, false, false));
         assert!(resume_reuses_process(current, requested, true, true));
 
         // Outra conversa do mesmo diretório: precisa reiniciar.
-        let other = Path::new(r"C:\Users\Pichau\.omp\agent\sessions\--p--\b.jsonl");
+        let other = Path::new(r"C:\Users\voce\.omp\agent\sessions\--p--\b.jsonl");
         assert!(!resume_reuses_process(current, other, false, false));
 
         // Mudar a aprovação automática exige um processo novo.

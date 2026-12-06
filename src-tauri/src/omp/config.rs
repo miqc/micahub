@@ -1,6 +1,8 @@
 //! Resolução do executável do OMP e configurações básicas do MVP.
 //!
-//! O caminho configurado por padrão é o launcher `omp.bat` informado pelo usuário.
+//! O caminho vem de `MICAHUB_OMP_PATH`; sem ela, vale a instalação local em
+//! `%LOCALAPPDATA%\omp` (o launcher `omp.bat`, ou o `omp.exe` quando só ele
+//! existe). Nenhum caminho de máquina fica embutido no código.
 //! Esse launcher é um script Python que atualiza preços e então executa o
 //! `omp.exe` real herdando stdio. Investigando o script (`omp.py`), verificamos
 //! que ele usa `argparse` com `parse_known_args()`, e por isso `--mode` é
@@ -17,13 +19,47 @@ use std::process::Command;
 
 use serde_json::{Map, Value};
 
-pub const DEFAULT_OMP_PATH: &str = r"D:\Users\micael.leal\Desktop\Docs\joaq\omp.bat";
+/// Nomes usados na instalação local, dentro de `%LOCALAPPDATA%\omp`.
+const INSTALL_DIR: &str = "omp";
+const LAUNCHER_NAME: &str = "omp.bat";
+const BINARY_NAME: &str = "omp.exe";
 
 /// Caminho do OMP configurado (variável de ambiente opcional para desenvolvimento).
 pub fn configured_path() -> PathBuf {
     env::var_os("MICAHUB_OMP_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_OMP_PATH))
+        .unwrap_or_else(default_path)
+}
+
+/// Caminho padrão: o launcher da instalação local ou, quando só o binário está
+/// lá, o próprio `omp.exe`. A escolha é refeita a cada chamada, então instalar o
+/// OMP depois de abrir o MicaHub já vale.
+fn default_path() -> PathBuf {
+    pick_launcher(&install_dir())
+}
+
+/// Arquivo a executar dentro do diretório de instalação: o launcher quando
+/// existe, senão o binário, senão o caminho esperado do launcher (para a
+/// mensagem de erro apontar onde o OMP deveria estar).
+fn pick_launcher(dir: &Path) -> PathBuf {
+    let launcher = dir.join(LAUNCHER_NAME);
+    if launcher.is_file() {
+        return launcher;
+    }
+    let binary = dir.join(BINARY_NAME);
+    if binary.is_file() {
+        return binary;
+    }
+    launcher
+}
+
+/// Diretório padrão de instalação do OMP.
+fn install_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join("AppData").join("Local")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(INSTALL_DIR)
 }
 
 /// Diretório de trabalho inicial da sessão.
@@ -69,7 +105,7 @@ pub fn resolve(path: &Path) -> Result<Environment, String> {
     if !is_wrapper {
         if !path.is_file() {
             return Err(format!(
-                "Executável do OMP não encontrado em {configured}. Ajuste o caminho nas configurações."
+                "Executável do OMP não encontrado em {configured}. Defina MICAHUB_OMP_PATH ou instale o OMP em %LOCALAPPDATA%\\omp."
             ));
         }
         return Ok(Environment {
@@ -103,12 +139,9 @@ pub fn resolve(path: &Path) -> Result<Environment, String> {
 
 /// Mesma ordem de busca usada por `omp.py` (`find_omp_binary`).
 fn find_omp_binary() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("omp").join("omp.exe"));
-    }
+    let mut candidates = vec![install_dir().join(BINARY_NAME)];
     if let Some(program_files) = env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(program_files).join("omp").join("omp.exe"));
+        candidates.push(PathBuf::from(program_files).join(INSTALL_DIR).join(BINARY_NAME));
     }
     for candidate in candidates {
         if candidate.is_file() {
@@ -118,7 +151,7 @@ fn find_omp_binary() -> Option<PathBuf> {
 
     let path_var = env::var_os("PATH")?;
     env::split_paths(&path_var)
-        .map(|dir| dir.join("omp.exe"))
+        .map(|dir| dir.join(BINARY_NAME))
         .find(|candidate| candidate.is_file())
 }
 
@@ -189,4 +222,50 @@ pub fn set_model_role(executable: &str, role: &str, model: &str) -> Result<(), S
         .map_err(|error| format!("Falha ao montar a configuração de papéis: {error}"))?;
     config_command(executable, &["config", "set", "modelRoles", &payload])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "micahub-config-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn escolhe_o_launcher_quando_ele_existe() {
+        let dir = temp_dir("launcher");
+        std::fs::write(dir.join(LAUNCHER_NAME), "").unwrap();
+        std::fs::write(dir.join(BINARY_NAME), "").unwrap();
+        assert_eq!(pick_launcher(&dir), dir.join(LAUNCHER_NAME));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cai_no_binario_quando_so_ele_existe() {
+        let dir = temp_dir("binary");
+        std::fs::write(dir.join(BINARY_NAME), "").unwrap();
+        assert_eq!(pick_launcher(&dir), dir.join(BINARY_NAME));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sem_instalacao_aponta_o_launcher_esperado() {
+        let dir = temp_dir("empty");
+        assert_eq!(pick_launcher(&dir), dir.join(LAUNCHER_NAME));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn instalacao_padrao_fica_sob_o_diretorio_local() {
+        let dir = install_dir();
+        assert_eq!(dir.file_name().unwrap(), INSTALL_DIR);
+    }
 }

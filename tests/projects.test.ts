@@ -42,7 +42,7 @@ test("filtro de histórico por projeto separa as conversas", () => {
 test("divergência entre projeto ativo e cwd real é detectada", () => {
   const active = "C:\\proj\\alpha";
   assert.equal(samePath(active, "c:/proj/alpha"), true);
-  assert.equal(samePath(active, "C:\\Users\\micael"), false);
+  assert.equal(samePath(active, "C:\\Users\\voce"), false);
   // Projeto ativo, mas o processo ainda está no diretório padrão do ambiente.
-  assert.equal(samePath(active, "C:\\Users\\micael.leal"), false);
+  assert.equal(samePath(active, "C:\\Users\\pessoa"), false);
 });

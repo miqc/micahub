@@ -74,6 +74,42 @@ const SKIP_DIRS: &[&str] = &[
     ".cache",
 ];
 
+/// Extensões de material privado: chaves e certificados nunca entram no
+/// snapshot nem no diff de um turno.
+const SKIP_FILE_SUFFIXES: &[&str] = &[
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk",
+];
+
+/// Nomes de arquivos de credencial.
+const SKIP_FILE_NAMES: &[&str] = &[
+    ".netrc",
+    ".pgpass",
+    ".npmrc",
+    ".git-credentials",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials",
+    "credentials.json",
+];
+
+/// Segredo do projeto: `.env` e variantes, chaves privadas e credenciais.
+///
+/// O workspace fica dentro do projeto (`.micahub/workspaces/...`), então copiar
+/// um `.env` para lá o exporia a um `git add` do projeto. O agente trabalha sem
+/// eles; quando o projeto precisa de uma variável, ela é declarada no código.
+fn is_secret_file(name: &str) -> bool {
+    let name = name.to_lowercase();
+    if name.starts_with(".env") {
+        return true;
+    }
+    SKIP_FILE_NAMES.contains(&name.as_str())
+        || SKIP_FILE_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
 /// Registro persistente de uma conversa.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -861,6 +897,9 @@ pub fn file_snapshot(root: &Path) -> FileSnapshot {
             if !meta.is_file() || files.len() >= MAX_FILE_SCAN {
                 continue;
             }
+            if is_secret_file(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
@@ -1098,6 +1137,9 @@ fn snapshot_project(project: &Path, workspace: &Path) -> SnapshotReport {
             if !meta.is_file() {
                 continue;
             }
+            if is_secret_file(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
                 truncated = true;
                 continue;
@@ -1271,6 +1313,43 @@ mod tests {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn segredos_do_projeto_nao_entram_no_workspace() {
+        let project = temp_project("secrets");
+        write(&project, "index.html", "<p>x</p>");
+        write(&project, ".env", "TOKEN=segredo");
+        write(&project, ".env.local", "TOKEN=segredo");
+        write(&project, "certs/server.pem", "chave");
+        write(&project, "certs/server.key", "chave");
+        write(&project, "keys/id_ed25519", "chave");
+        write(&project, ".npmrc", "//registry:_authToken=segredo");
+        write(&project, "app/config.json", "{}");
+
+        let manager = WorkspaceManager::new();
+        let rt = runtime();
+        let chat = rt.block_on(async { manager.create_chat(&project).await.unwrap() });
+        let workspace = Path::new(&chat.workspace_path);
+
+        // O que é do projeto continua lá; credencial não.
+        assert!(workspace.join("index.html").is_file());
+        assert!(workspace.join("app/config.json").is_file());
+        assert!(!workspace.join(".env").exists());
+        assert!(!workspace.join(".env.local").exists());
+        assert!(!workspace.join("certs/server.pem").exists());
+        assert!(!workspace.join("certs/server.key").exists());
+        assert!(!workspace.join("keys/id_ed25519").exists());
+        assert!(!workspace.join(".npmrc").exists());
+
+        // O original fica intacto.
+        assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), "TOKEN=segredo");
+
+        // E o segredo também não aparece como arquivo produzido pelo turno.
+        let snapshot = file_snapshot(workspace);
+        assert!(!snapshot.keys().any(|rel| rel.contains(".env")));
+
+        fs::remove_dir_all(&project).ok();
     }
 
     #[test]
