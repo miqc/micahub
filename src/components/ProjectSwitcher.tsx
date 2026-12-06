@@ -74,14 +74,14 @@ export function ProjectSwitcher({
         title={subtitle}
         whileHover={{ y: -1 }}
         transition={quick}
-        className={`flex w-full items-center gap-2.5 rounded-[10px] border px-2.5 py-2 text-left transition-colors ${
+        className={`flex w-full min-w-0 items-center gap-2 rounded-[9px] border px-2 py-1.5 text-left transition-colors ${
           mismatch || (active && !active.exists)
             ? "border-amber-400/25 bg-amber-400/[0.06] hover:border-amber-400/40"
             : "border-white/[0.06] bg-ink-850 hover:border-white/[0.12] hover:bg-ink-800"
         }`}
       >
         <span
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] ${
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] ${
             active
               ? "bg-accent/10 text-accent"
               : "bg-white/[0.05] text-mist-400"
