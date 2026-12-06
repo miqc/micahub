@@ -179,6 +179,11 @@ pub enum DeltaKind {
     Thinking,
 }
 
+/// Fase do processo, como o frontend recebe em `status`.
+///
+/// Só entram as fases que o backend realmente publica. Erro de execução chega
+/// por `error` (frame) e `exited` (processo), e o frontend marca a fase de erro
+/// a partir deles — não existe `status: "error"` no protocolo.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
@@ -187,7 +192,6 @@ pub enum RunStatus {
     Streaming,
     Idle,
     Stopped,
-    Error,
 }
 
 /// Tarefa do plano do agente (`todo` tool).

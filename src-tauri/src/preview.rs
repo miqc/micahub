@@ -1308,11 +1308,8 @@ mod tests {
         fs::write(path, body).unwrap();
     }
 
-    fn sync(root: &Path) -> PreviewState {
-        sync_blocking(root, None, "token", None).expect("sincronizar").1
-    }
-
-    fn sync_for(root: &Path, hint: Option<&str>) -> PreviewState {
+    /// Sincroniza com um token fixo; `hint` é a entrada declarada pelo agente.
+    fn sync(root: &Path, hint: Option<&str>) -> PreviewState {
         sync_blocking(root, hint, "token", None).expect("sincronizar").1
     }
 
@@ -1334,7 +1331,7 @@ mod tests {
         write(&dir, "site/styles.css", "body{background:url('img/fundo.png')}");
         write(&dir, "site/img/fundo.png", "png");
 
-        let state = sync_for(&dir, Some("site/index.html"));
+        let state = sync(&dir, Some("site/index.html"));
         assert_eq!(state.status, PreviewStatus::Ready);
         assert_eq!(state.kind, Some(PreviewKind::Html));
         assert_eq!(state.entry.as_deref(), Some("site/index.html"));
@@ -1356,7 +1353,7 @@ mod tests {
         let dir = temp_dir("original");
         // O snapshot do projeto pode ter páginas; o preview começa vazio.
         write(&dir, "index.html", "<p>original</p>");
-        let state = sync(&dir);
+        let state = sync(&dir, None);
         assert_eq!(state.status, PreviewStatus::Empty);
         assert!(state.entry.is_none());
         fs::remove_dir_all(&dir).ok();
@@ -1366,9 +1363,9 @@ mod tests {
     fn sincronizacao_e_idempotente() {
         let dir = temp_dir("idem");
         write(&dir, "index.html", "<p>a</p>");
-        let first = sync_for(&dir, Some("index.html"));
+        let first = sync(&dir, Some("index.html"));
         let first_manifest = manifest(&dir);
-        let second = sync_for(&dir, Some("index.html"));
+        let second = sync(&dir, Some("index.html"));
         let second_manifest = manifest(&dir);
 
         assert_eq!(first.revision, second.revision);
@@ -1383,9 +1380,9 @@ mod tests {
         let dir = temp_dir("css");
         write(&dir, "index.html", "<link rel=stylesheet href=styles.css>");
         write(&dir, "styles.css", "body{color:red}");
-        let first = sync_for(&dir, Some("index.html"));
+        let first = sync(&dir, Some("index.html"));
         write(&dir, "styles.css", "body{color:blue} /* alterado */");
-        let second = sync_for(&dir, Some("index.html"));
+        let second = sync(&dir, Some("index.html"));
 
         assert_eq!(second.revision, first.revision + 1);
         let mirrored = fs::read_to_string(dir.join(MIRROR).join("styles.css")).unwrap();
@@ -1399,11 +1396,11 @@ mod tests {
         let dir = temp_dir("remove");
         write(&dir, "index.html", "<link rel=stylesheet href=extra.css><p>x</p>");
         write(&dir, "extra.css", "p{color:red}");
-        let first = sync_for(&dir, Some("index.html"));
+        let first = sync(&dir, Some("index.html"));
         assert!(first.files.contains(&"extra.css".to_string()));
 
         fs::remove_file(dir.join("extra.css")).unwrap();
-        let second = sync_for(&dir, Some("index.html"));
+        let second = sync(&dir, Some("index.html"));
         assert!(!second.files.contains(&"extra.css".to_string()));
         assert!(!dir.join(MIRROR).join("extra.css").exists());
         fs::remove_dir_all(&dir).ok();
@@ -1438,13 +1435,13 @@ mod tests {
     fn pdf_e_imagem_sao_visualizaveis_sozinhos() {
         let dir = temp_dir("media");
         fs::write(dir.join("relatorio.pdf"), b"%PDF-1.4").unwrap();
-        let state = sync_for(&dir, Some("relatorio.pdf"));
+        let state = sync(&dir, Some("relatorio.pdf"));
         assert_eq!(state.kind, Some(PreviewKind::Pdf));
         assert_eq!(state.files, vec!["relatorio.pdf".to_string()]);
 
         let dir2 = temp_dir("imagem");
         fs::write(dir2.join("grafico.png"), b"png").unwrap();
-        let state = sync_for(&dir2, Some("grafico.png"));
+        let state = sync(&dir2, Some("grafico.png"));
         assert_eq!(state.kind, Some(PreviewKind::Image));
         fs::remove_dir_all(&dir).ok();
         fs::remove_dir_all(&dir2).ok();
@@ -1672,7 +1669,7 @@ mod tests {
         let dir = temp_dir("bundler");
         write(&dir, "package.json", "{\"scripts\":{\"dev\":\"vite\"}}");
         write(&dir, "index.html", "<script type=module src=/src/main.ts></script>");
-        let state = sync(&dir);
+        let state = sync(&dir, None);
         assert_eq!(state.status, PreviewStatus::Empty);
         fs::remove_dir_all(&dir).ok();
     }
@@ -1687,7 +1684,7 @@ mod tests {
 
         let dir = temp_dir("traversal");
         write(&dir, "index.html", "<p>x</p>");
-        sync_for(&dir, Some("index.html"));
+        sync(&dir, Some("index.html"));
         assert!(resolve_request(&dir, "/../Cargo.toml").is_none());
         assert!(resolve_request(&dir, "/%2e%2e/Cargo.toml").is_none());
         assert!(resolve_request(&dir, "/index.html").is_some());
@@ -1717,7 +1714,7 @@ mod tests {
         write(&dir, "index.html", "<img src=grande.png>");
         let big = vec![0u8; (MAX_FILE_BYTES + 1) as usize];
         fs::write(dir.join("grande.png"), big).unwrap();
-        let state = sync_for(&dir, Some("index.html"));
+        let state = sync(&dir, Some("index.html"));
         assert!(!state.files.contains(&"grande.png".to_string()));
         assert!(state.error.unwrap().contains("grande.png"));
         fs::remove_dir_all(&dir).ok();
