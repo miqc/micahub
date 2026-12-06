@@ -1,5 +1,20 @@
+# Dependências
+node_modules/
+
+# Build da interface
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Build do Rust além do padrão `src-tauri/target` (CARGO_TARGET_DIR)
+src-tauri/target-*/
+
+# Gerados pelo MicaHub dentro do projeto: espelho do Instant Preview e
+# workspaces das conversas
+.micahub/
+
 # Logs
-logs
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -7,26 +22,15 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
-
-# Espelho do Instant Preview (gerado pelo MicaHub, nunca versionado)
-.micahub/
-
-# Diretórios de build do Rust além do padrão `src-tauri/target`
-src-tauri/target-*/
-
-# Sondagens e capturas locais: scripts de depuração, não fazem parte do app
-.probe/
-
-# Páginas escritas pelo agente na raiz do projeto são artefatos de teste;
-# a única página fonte é o `index.html` do Vite.
+# Páginas escritas na raiz pelo agente são artefatos de teste; a única página
+# fonte é o `index.html` do Vite
 /*.html
 !/index.html
 
-# Editor directories and files
+# Ambiente
+*.local
+
+# Editores e sistema
 .vscode/*
 !.vscode/extensions.json
 .idea
