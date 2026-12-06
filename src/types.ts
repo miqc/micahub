@@ -104,17 +104,33 @@ export type OmpEvent =
       detail: string;
       args: unknown;
     }
-  | { type: "toolUpdate"; id: string; preview: string }
+  | {
+      type: "toolUpdate";
+      id: string;
+      /** Saída parcial acumulada (o OMP reenvia o texto inteiro). */
+      output: string;
+    }
   | {
       type: "toolEnd";
       id: string;
       name: string;
       isError: boolean;
-      preview: string;
+      /** Saída final completa da ferramenta. */
+      output: string;
+      /** Duração medida pelo OMP, quando informada (`bash`). */
+      durationMs: number | null;
+      /** Diff textual devolvido por `edit`/`write`, quando houver. */
+      diff: string | null;
     }
   | { type: "fileChange"; id: string; change: FileChange }
   | { type: "activity"; level: string; source: string; message: string }
-  | { type: "promptResult"; status: string; sessionSettled: boolean }
+  | {
+      type: "promptResult";
+      status: string;
+      sessionSettled: boolean;
+      /** Arquivos que o turno produziu no workspace. */
+      files: TurnFile[];
+    }
   | { type: "exited"; code: number | null }
   | { type: "error"; message: string };
 
@@ -134,6 +150,29 @@ export type Launch = {
   autoApprove: boolean;
 };
 
+/** Conversa com workspace exclusivo (projeto → chat → workspace). */
+export type ChatView = {
+  projectId: string;
+  chatId: string;
+  workspaceId: string;
+  projectPath: string;
+  workspacePath: string;
+  sessionFile: string | null;
+  /** Documento de entrada do Preview desta conversa. */
+  entry: string | null;
+  previewDismissed: boolean;
+  createdAt: number;
+  updatedAt: number;
+  /** O snapshot inicial não copiou todo o projeto (limite). */
+  truncated: boolean;
+};
+
+/** Resultado de abrir/criar uma conversa: identidade + processo. */
+export type ChatLaunch = {
+  chat: ChatView | null;
+  launch: Launch;
+};
+
 export type FileChange = {
   path: string;
   op: "create" | "update" | "delete" | string;
@@ -148,11 +187,30 @@ export type SessionSummary = {
   cwd: string | null;
   /** Última gravação da sessão, em milissegundos desde a época. */
   updatedAt: number;
+  /** Categoria personalizada do histórico; `null` = agrupada por data. */
+  category?: string | null;
+  /** Fixada no topo do histórico pelo usuário. */
+  pinned?: boolean;
+  /** Workspace dono da sessão; `null` em sessão legada ainda não adotada. */
+  chatId?: string | null;
+  workspaceId?: string | null;
+  projectId?: string | null;
+  /** Nome do projeto, para o histórico não exibir o workspace. */
+  projectName?: string | null;
+};
+
+/** Categoria criada pelo usuário para agrupar conversas do histórico. */
+export type ChatCategory = {
+  id: string;
+  name: string;
+  createdAt: number;
 };
 
 export type SessionHistoryMessage = {
   id: string;
   role: string;
+  /** Arquivos que esta mensagem gerou (registrados pelo MicaHub). */
+  files?: TurnFile[];
   text: string;
   thinking: string;
   provider: string | null;
@@ -165,6 +223,8 @@ export type SessionHistory = {
   path: string;
   title: string | null;
   cwd: string | null;
+  /** Modelo com que a conversa foi usada (`provider/modelo`). */
+  model?: string | null;
   messages: SessionHistoryMessage[];
 };
 
@@ -174,6 +234,21 @@ export type ImageAttachment = {
   mimeType: string;
   /** Nome do arquivo, só para exibir o anexo no chat. */
   name: string;
+};
+
+/**
+ * Arquivo que o turno criou ou alterou no workspace.
+ *
+ * Vem do backend (diferença entre dois snapshots do workspace), então inclui
+ * arquivos gerados por comando de shell, não só os escritos pela ferramenta.
+ */
+export type TurnFile = {
+  /** Caminho absoluto, como o OMP reporta nas mudanças de ferramenta. */
+  path: string;
+  /** Caminho relativo ao workspace: é o que o Preview entende. */
+  rel: string;
+  op: "create" | "update" | string;
+  size: number;
 };
 
 export type ChatMessage = {
@@ -198,6 +273,8 @@ export type ChatMessage = {
   fileChanges?: FileChange[];
   /** Atividades executadas no turno, congeladas quando ele termina. */
   turnActivity?: ActivityEntry[];
+  /** Arquivos que o turno criou/alterou, para os cartões de anexo. */
+  files?: TurnFile[];
   /** Imagens enviadas junto da mensagem. */
   images?: ImageAttachment[];
   at: number;
@@ -234,6 +311,17 @@ export type ActivityEntry = {
   target?: string;
   /** Saída acumulada (parcial durante a execução, final ao concluir). */
   output?: string;
+  /** Argumentos originais da chamada, como o OMP enviou. */
+  args?: unknown;
+  /** Duração medida pelo OMP (`wallTimeMs`), quando informada. */
+  durationMs?: number;
+  /** Diff textual devolvido pela ferramenta, quando houver. */
+  diff?: string;
+  /**
+   * O que o agente está fazendo, em uma linha (intenção declarada na chamada
+   * ou rótulo derivado). É o texto do status acima do campo de digitação.
+   */
+  statusText?: string;
   /**
    * Mensagem do assistente que estava em cena quando a atividade começou. É o
    * que garante a ordem cronológica: o bloco aparece logo depois dela, antes do
@@ -243,7 +331,6 @@ export type ActivityEntry = {
   /** Mudança de arquivo associada à chamada, quando houve. */
   change?: FileChange;
   detail?: string;
-  preview?: string;
   level?: string;
   status: "running" | "done" | "error" | "info" | "warning";
   startedAt: number;
@@ -311,4 +398,86 @@ export type ModelDaily = {
   saved: number;
   /** Custo de todos os modelos hoje, para dar contexto. */
   dayCost: number;
+};
+
+/** Faixa de ask publicada: preço e quantos provedores a oferecem. */
+export type PriceTier = {
+  price: number;
+  available: number;
+};
+
+/** Modelo do catálogo público da InferHub (preços em US$ por milhão de tokens). */
+export type CatalogModel = {
+  id: string;
+  name: string;
+  provider: string;
+  /** Upstream responsável (Anthropic, Alibaba Token Plan, …). */
+  upstream: string;
+  upstreamPrefix: string;
+  /** `alias` (auto-roteado) ou `route` (`prefixo/modelo`). */
+  kind: "alias" | "route" | string;
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+  modalities: string[];
+  reasoningLevels: string[];
+  supportsCache: boolean;
+  /** Acerto de cache publicado pela InferHub (0–1). */
+  cacheHitRate: number | null;
+  /** Menor ask publicado, US$/Mtok. `null` quando ninguém está roteando. */
+  input: number | null;
+  output: number | null;
+  /** Todas as faixas de ask (preço + provedores disponíveis). */
+  inputTiers?: PriceTier[];
+  outputTiers?: PriceTier[];
+  /** Soma dos provedores com ask de entrada. */
+  availableProviders?: number;
+  /** Preço oficial de referência do upstream. */
+  officialInput: number | null;
+  officialOutput: number | null;
+  available: boolean;
+  free: boolean;
+};
+
+export type ModelsState = {
+  syncedAt: number | null;
+  source: string;
+  stale: boolean;
+  models: CatalogModel[];
+  stack: string[];
+  /** Chaves `provedor::id` favoritadas; independem do stack. */
+  favorites: string[];
+  warning: string | null;
+};
+
+/** Estado do workspace de Instant Preview de um projeto. */
+export type PreviewStatus = "ready" | "empty" | "error";
+
+/** Tipo do conteúdo do arquivo de entrada. */
+export type PreviewKind = "html" | "pdf" | "image";
+
+/** Modo de visualização do preview. */
+export type PreviewDevice = "desktop" | "mobile";
+
+export type PreviewState = {
+  /** Identificadores da instância: todo evento carrega os três. */
+  projectId: string;
+  chatId: string;
+  workspaceId: string;
+  status: PreviewStatus;
+  /** Tipo do conteúdo; `null` quando não há nada visualizável. */
+  kind: PreviewKind | null;
+  /** URL do protocolo interno, com `?v=` para invalidar cache. */
+  url: string | null;
+  /** Arquivo de entrada, relativo ao workspace da conversa. */
+  entry: string | null;
+  /** Páginas HTML produzidas nesta conversa, para o seletor do painel. */
+  pages: string[];
+  /** Arquivos sincronizados, relativos ao workspace da conversa. */
+  files: string[];
+  /** Sobe a cada alteração real de conteúdo; eventos antigos são descartados. */
+  revision: number;
+  /** Instante da última alteração, em milissegundos desde a época. */
+  updatedAt: number;
+  /** Motivo de falha ou de arquivos que não puderam ser copiados. */
+  error: string | null;
 };
