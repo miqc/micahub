@@ -1,6 +1,38 @@
+@import "katex/dist/katex.min.css";
+@import "highlight.js/styles/github-dark.min.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* Degradê da faixa de controles na listagem de conversas.
+   Duas camadas: a de baixo pinta a superfície da barra lateral (ink-900) e a
+   de cima repete a tinta branca da linha, na mesma proporção do hover/ativo.
+   O resultado termina exatamente na cor de fundo da linha em cada estado, de
+   modo que o conteúdo que passa por baixo dos botões some sem emenda. */
+.row-fade {
+  --row-fade-tint: rgb(255 255 255 / 0.035);
+  /* A rampa termina em 46% (logo antes do primeiro botão): atrás dos controles
+     o degradê já é a cor cheia da linha, então nada do conteúdo que passa por
+     baixo transparece entre os botões. */
+  background-image:
+    linear-gradient(
+      to right,
+      rgb(255 255 255 / 0) 0%,
+      var(--row-fade-tint) 46%,
+      var(--row-fade-tint) 100%
+    ),
+    linear-gradient(to right, rgb(20 20 19 / 0) 0%, #141413 46%, #141413 100%);
+}
+
+/* Linha ativa: a tinta de fundo dela é mais forte (`bg-white/[0.055]`). */
+.row-fade[data-tint="active"] {
+  --row-fade-tint: rgb(255 255 255 / 0.055);
+}
+
+/* Cabeçalho de grupo: o fundo é o próprio ink-900, sem tinta branca. */
+.row-fade[data-tint="flat"] {
+  --row-fade-tint: rgb(255 255 255 / 0);
+}
 
 /* Charcoal UI usa botões em formato pílula por padrão. O MicaHub usa cantos
    discretos para manter a linguagem visual de produto desktop. */
@@ -116,16 +148,6 @@
 }
 
 @layer utilities {
-  /*
-   * Fórmula longa não pode empurrar o layout: em painel estreito (modo
-   * dividido) ela rola dentro do próprio bloco, como no GitHub.
-   */
-  .katex-display {
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding-bottom: 2px;
-  }
-
   .drag-region {
     -webkit-app-region: drag;
   }
@@ -162,67 +184,91 @@
   }
 }
 
-/* Realce de sintaxe dos blocos de código (highlight.js), na paleta do tema.
-   Verde da marca para palavras reservadas, âmbar para strings, azul para
-   tipos e funções, cinza para comentários. */
-.md-code .hljs-comment,
-.md-code .hljs-quote {
-  color: #6b6861;
-  font-style: italic;
+/* Markdown ------------------------------------------------------------------
+   Regras fora das camadas do Tailwind: precisam vencer o tema do highlight.js
+   importado no topo do arquivo. */
+
+/* Espaçamento nas bordas do documento. Precisa valer para os filhos diretos do
+   contêiner, e não para o primeiro/último de cada fragmento: durante o
+   streaming o texto é renderizado em dois pedaços, e `first:`/`last:` em cada
+   um deles colapsaria a margem entre o prefixo e a cauda — o espaço "saltaria"
+   ao fim do streaming. */
+.markdown > :first-child {
+  margin-top: 0;
 }
 
-.md-code .hljs-keyword,
-.md-code .hljs-selector-tag,
-.md-code .hljs-literal,
-.md-code .hljs-doctag,
-.md-code .hljs-meta .hljs-keyword {
-  color: #8ff3bc;
+.markdown > :last-child {
+  margin-bottom: 0;
 }
 
-.md-code .hljs-string,
-.md-code .hljs-regexp,
-.md-code .hljs-addition,
-.md-code .hljs-attribute {
-  color: #e5c07b;
+/* O tema do highlight.js aplica fundo e `padding: 1em` no `<code>`; o bloco do
+   MicaHub já tem moldura e espaçamento próprios no `<pre>`, então só o interno
+   é zerado — zerar o `<pre>` também deixaria o código colado na borda. */
+.markdown .md-code {
+  tab-size: 2;
 }
 
-.md-code .hljs-number,
-.md-code .hljs-symbol,
-.md-code .hljs-bullet,
-.md-code .hljs-variable.constant_ {
-  color: #d9a06b;
+.markdown .md-code code {
+  font-family: inherit;
 }
 
-.md-code .hljs-title,
-.md-code .hljs-title.function_,
-.md-code .hljs-title.class_,
-.md-code .hljs-type,
-.md-code .hljs-built_in {
-  color: #8fc7e8;
+.markdown .md-code code.hljs {
+  display: block;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+  color: inherit;
 }
 
-.md-code .hljs-attr,
-.md-code .hljs-property,
-.md-code .hljs-name,
-.md-code .hljs-selector-id,
-.md-code .hljs-selector-class {
-  color: #b8d4a8;
+/* Tabelas largas rolam dentro do próprio contêiner, sem alargar a mensagem. */
+.markdown .md-table {
+  max-width: 100%;
 }
 
-.md-code .hljs-operator,
-.md-code .hljs-punctuation,
-.md-code .hljs-meta {
-  color: #b5b2aa;
+.markdown .md-table table {
+  min-width: 100%;
+  width: max-content;
 }
 
-.md-code .hljs-deletion {
-  color: #f87171;
+.markdown img {
+  max-width: 100%;
+  height: auto;
 }
 
-.md-code .hljs-emphasis {
-  font-style: italic;
+/* Matemática em bloco: centralizada e com rolagem própria quando excede a
+   largura da mensagem. */
+.markdown .katex-display {
+  margin: 0.65em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
 }
 
-.md-code .hljs-strong {
-  font-weight: 600;
+.markdown .katex {
+  font-size: 1.05em;
+}
+
+/* Cursor do streaming preso ao fim do último texto, em vez de uma linha
+   própria que empurraria o layout a cada token. Precisa cair no elemento que
+   de fato termina em texto: num item de lista com sublista, o fim é bloco, e o
+   cursor iria para uma linha solta abaixo. */
+.markdown-live > :last-child:is(p, h1, h2, h3, h4, h5, h6)::after,
+.markdown-live > :last-child > p:last-child::after,
+.markdown-live
+  > :last-child:is(ul, ol)
+  > li:last-child:not(:has(> ul, > ol, > p, > pre, > table))::after,
+.markdown-live
+  > :last-child:is(ul, ol)
+  > li:last-child
+  > p:last-child::after,
+.markdown-live > :last-child blockquote > :last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 0.95em;
+  margin-left: 3px;
+  border-radius: 1px;
+  vertical-align: text-bottom;
+  background: #6ee7a0;
+  animation: caret-blink 1s step-end infinite;
 }
