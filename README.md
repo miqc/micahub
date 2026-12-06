@@ -40,6 +40,12 @@ The `Project → Chat → Workspace → Preview` chain is explicit, persisted to
 - **Preview** — belongs to a workspace, with its own entry document, revision and open preference. Every event carries `projectId`, `chatId`, `workspaceId` and `revision`; anything from another conversation is discarded.
 - **History** — sessions are read from disk and reopened with the same identity, so they survive app restarts.
 
+### The agent engine (OMP)
+
+MicaHub ships no model of its own. The work is done by **OMP**, the coding agent executable bundled with the app: the backend spawns it as a child process, writes commands to its stdin and reads a JSONL event stream from its stdout. Reasoning deltas, tool calls, file changes and usage arrive there and are translated into MicaHub's contracts before reaching the UI.
+
+OMP also owns the conversation storage — `%USERPROFILE%\.omp\agent\sessions\` — the same directory that backs the terminal's `/resume`, so the history listed in the app and the one listed in the terminal are the same conversations. Replacing the engine means implementing the same boundary; nothing above it changes.
+
 ## Features
 
 | | |
