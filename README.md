@@ -5,7 +5,7 @@
 <h1 align="center">MicaHub</h1>
 
 <p align="center">
-  <em>Um estúdio desktop para conversar com um agente de código — e ver, ao vivo, o que ele constrói.</em>
+  <em>A desktop studio for talking to a coding agent — and watching what it builds, live.</em>
 </p>
 
 <p align="center">
@@ -14,107 +14,78 @@
 
 ---
 
-## O que é
+## Overview
 
-MicaHub é um aplicativo desktop que coloca uma janela no lugar do terminal: você descreve o que quer, o agente escreve os arquivos e o resultado aparece renderizado ao lado da conversa que o pediu.
+MicaHub puts a window where the terminal used to be: you describe what you want, the agent writes the files, and the result renders next to the conversation that asked for it.
 
-Cada conversa roda em um **diretório de trabalho exclusivo** e tem o seu próprio **Instant Preview**. O projeto é o contêiner; as conversas não se misturam.
+Each conversation runs in its **own working directory** with its **own live preview**, so parallel work never bleeds together. The project is the container; conversations stay isolated inside it.
 
-O motor do agente é acessado por uma camada de integração isolada (`AgentEngine`), hoje ligada ao OMP. O restante do aplicativo não conhece os detalhes desse motor — sessões, eventos e ferramentas chegam traduzidos em contratos próprios.
+The agent engine is reached through a thin integration boundary (`AgentEngine`), currently wired to OMP. The rest of the app never sees engine internals — sessions, events and tool calls arrive translated into MicaHub's own contracts.
 
-## Arquitetura
+## How it works
 
 ```mermaid
 flowchart LR
-  P["Projeto<br/>arquivos originais"]
-  P --> A["Chat A"]
+  P["Project<br/>original files"] --> A["Chat A"]
   P --> B["Chat B"]
-  A --> WA["Workspace A<br/>diretório do agente"]
-  B --> WB["Workspace B<br/>diretório do agente"]
+  A --> WA["Workspace A<br/>agent working directory"]
+  B --> WB["Workspace B<br/>agent working directory"]
   WA --> VA["Preview A"]
   WB --> VB["Preview B"]
 ```
 
-A relação `Projeto → Chat → Workspace → Preview` é explícita, persistida em disco e verificada pelo backend:
+The `Project → Chat → Workspace → Preview` chain is explicit, persisted to disk and validated by the backend:
 
-- **Workspace** — criado junto com a conversa, a partir de um snapshot dos arquivos do projeto. É o diretório em que o agente trabalha; duas conversas nunca compartilham o mesmo.
-- **Preview** — pertence a um workspace, com documento de entrada, revisão e preferência de abertura próprios. Cada evento carrega `projectId`, `chatId`, `workspaceId` e `revision`; o que chega de outra conversa é descartado.
-- **Histórico** — as sessões são lidas do disco e reabertas com a mesma identidade, então sobrevivem ao fechamento do aplicativo.
+- **Workspace** — created with the conversation from a snapshot of the project files. It is the directory the agent works in; two conversations never share one.
+- **Preview** — belongs to a workspace, with its own entry document, revision and open preference. Every event carries `projectId`, `chatId`, `workspaceId` and `revision`; anything from another conversation is discarded.
+- **History** — sessions are read from disk and reopened with the same identity, so they survive app restarts.
 
-## Recursos
+## Features
 
-| Recurso | O que faz |
+| | |
 |---|---|
-| **Chat em tempo real** | Raciocínio e blocos de ferramenta separados: comando, saída, duração e erro, expansíveis e na ordem em que aconteceram. |
-| **Status acima do campo** | Uma linha com a operação atual (`Executando comando`, `Raciocinando`), sem competir com os detalhes da conversa. |
-| **Instant Preview** | HTML, CSS e JavaScript renderizados no WebView2 isolado, sem servidor, sem build e sem Node. |
-| **Painéis** | Duas conversas vivas lado a lado, histórico com categorias e fixadas, catálogo de modelos com preços, uso por modelo. |
-| **Interface** | Markdown com KaTeX e realce de sintaxe, navegação entre mensagens, barra lateral redimensionável. |
+| **Real-time chat** | Reasoning and tool blocks kept separate: command, output, duration and error, expandable and in the order they happened. |
+| **Instant Preview** | HTML, CSS and JavaScript rendered in an isolated WebView2 — no server, no build step, no Node. |
+| **Parallel work** | Two live conversations side by side, pinned history with categories, model catalog with pricing, and usage per model. |
+| **Interface** | Markdown with KaTeX and syntax highlighting, message navigation, resizable sidebar. |
 
-### Segurança do Preview
+The preview is served over the internal `micahub-preview` protocol from `<workspace>/.micahub/preview`. Nothing outside that mirror is served, and the page cannot reach the app's API, credentials or arbitrary files.
 
-O conteúdo visualizado roda no protocolo interno `micahub-preview`, servido a partir de `<workspace>/.micahub/preview`. Nada fora desse espelho é servido, e a página não alcança a API do aplicativo, credenciais ou arquivos arbitrários do sistema.
+## Getting started
 
-## Rodando
-
-Pré-requisitos: **Node.js**, **Rust** (toolchain estável) e o executável do motor do agente instalado localmente.
+Prerequisites: **Node.js**, a stable **Rust** toolchain, and the agent engine executable installed locally.
 
 ```bash
 npm install
-npm run tauri dev     # aplicativo com recarga da interface
+npm run tauri dev
 ```
 
-O caminho do executável é resolvido no backend: `MICAHUB_OMP_PATH`, quando presente; senão o OMP empacotado no instalador; senão a instalação local em `%LOCALAPPDATA%\omp`.
+The engine path is resolved in the backend: `MICAHUB_OMP_PATH` when set, otherwise the OMP bundled with the installer, otherwise the local install under `%LOCALAPPDATA%\omp`.
+
+## Development
 
 ```bash
-npm test              # testes da interface (node:test)
-cd src-tauri && cargo test --lib   # testes do backend
-npm run build         # tsc + vite build
+npm test                        # frontend tests (node:test)
+cd src-tauri && cargo test --lib  # backend tests
+npm run build                   # tsc + vite build
 ```
 
-## Instalador (Windows)
+## Installer and releases
 
 ```bash
-npm run build:installer
+npm run build:installer   # bundles OMP, builds and signs the NSIS installer + .sig
+npm run latest:json       # updater manifest at .../bundle/nsis/latest.json
 ```
 
-O script copia o OMP para o pacote, compila, assina e gera
-`src-tauri/target/release/bundle/nsis/MicaHub_<versão>_x64-setup.exe` (e o
-`.sig` usado pelo updater). A versão vem de `package.json`, única fonte.
+Output lands in `src-tauri/target/release/bundle/nsis/`; the version comes from `package.json`. The signing key lives outside the repo at `src-tauri/.tauri/micahub.key` and is read automatically. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which rebuilds on CI and publishes a draft release with the installer, its `.sig` and `latest.json`.
 
-A chave privada de assinatura fica fora do repositório, em
-`src-tauri/.tauri/micahub.key`; o `build:installer` a lê automaticamente.
-Para gerar uma nova: `npx tauri signer generate -w src-tauri/.tauri/micahub.key`
-(a chave pública correspondente vai em `plugins.updater.pubkey` do
-`tauri.conf.json`).
+## Where data lives
 
-## Publicando um release
-
-```bash
-npm run build:installer   # instalador + .sig
-npm run latest:json       # manifest do updater em .../bundle/nsis/latest.json
-git tag v1.0.0-beta.1 && git push origin v1.0.0-beta.1
-```
-
-A tag dispara `.github/workflows/release.yml`, que recompila no CI e publica um
-rascunho com `MicaHub_<versão>_x64-setup.exe`, o `.sig` e o `latest.json`.
-O CI precisa dos segredos `TAURI_SIGNING_PRIVATE_KEY` (conteúdo do arquivo
-`.key`) e `MICAHUB_OMP_URL` (URL do `omp.exe` embarcado).
-
-Para publicar à mão, anexe ao release os três arquivos gerados localmente —
-o `latest.json` precisa estar no release, senão o updater não encontra a
-versão nova.
-
-## Onde ficam os dados
-
-| Caminho | Conteúdo |
+| Path | Contents |
 |---|---|
-| `<projeto>/.micahub/workspaces/<chatId>/workspace/` | Arquivos da conversa — o diretório de trabalho do agente |
-| `<projeto>/.micahub/workspaces/<chatId>/workspace.json` | Identidade da conversa e do workspace, entrada do preview |
-| `<projeto>/.micahub/workspaces/index.json` | Associação projeto → chat → workspace |
-| `<projeto>/.micahub/workspaces/<chatId>/workspace/.micahub/preview/` | Espelho somente leitura servido ao WebView2 |
-| `%APPDATA%/com.micahub.desktop/` | `projects.json`, `titles.json`, `library.json`, `providers.json`, `models.json`, `preferences.json` |
+| `<project>/.micahub/workspaces/<chatId>/workspace/` | The conversation's files — the agent's working directory |
+| `<project>/.micahub/workspaces/<chatId>/workspace.json` | Conversation and workspace identity, preview entry |
+| `<project>/.micahub/workspaces/index.json` | Project → chat → workspace mapping |
+| `%APPDATA%/com.micahub.desktop/` | Projects, titles, library, providers, models and preferences |
 
-Os arquivos originais do projeto nunca são alterados pelo agente. O diretório `.micahub/` é gerado e fica fora do controle de versão.
-
-Nada disso fica na pasta de instalação (`%LOCALAPPDATA%\MicaHub`): atualizar, reinstalar ou desinstalar preserva projetos, conversas e credenciais. O desinstalador só apaga os dados do usuário se a caixa "delete app data" for marcada explicitamente.
+The project's original files are never modified by the agent, and `.micahub/` is generated and kept out of version control. None of this lives in the install folder (`%LOCALAPPDATA%\MicaHub`), so updating, reinstalling or uninstalling keeps projects, conversations and credentials — the uninstaller only removes user data when "delete app data" is explicitly checked.
