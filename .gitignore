@@ -40,3 +40,12 @@ lerna-debug.log*
 *.njsproj
 *.sln
 *.sw?
+
+# Instaladores gerados por `tauri build`
+src-tauri/target/release/bundle/
+
+# OMP empacotado no instalador (copiado por `npm run prepare:omp`)
+src-tauri/resources/omp/
+
+# Chaves de assinatura das atualizações (privada e pública geradas localmente)
+src-tauri/.tauri/

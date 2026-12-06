@@ -1043,7 +1043,19 @@ pub fn run() {
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        // Atualizações pelo mecanismo oficial do Tauri: o pacote é verificado
+        // com a chave pública de `plugins.updater` antes de ser instalado.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // O OMP vai dentro do instalador (`resource_dir/omp/omp.exe`).
+            // O caminho é resolvido aqui porque depende de onde o aplicativo
+            // foi instalado; nenhum caminho de máquina fica na configuração.
+            if let Ok(resources) = app.path().resource_dir() {
+                let bundled = resources.join("omp").join("omp.exe");
+                if bundled.is_file() {
+                    omp::config::set_bundled_path(bundled);
+                }
+            }
             // Workspace do Instant Preview: espelho de arquivos por projeto,
             // sem processo nenhum. Os dois bridges avisam quando o agente
             // altera um arquivo.

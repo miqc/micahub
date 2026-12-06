@@ -16,6 +16,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
@@ -24,10 +25,24 @@ const INSTALL_DIR: &str = "omp";
 const LAUNCHER_NAME: &str = "omp.bat";
 const BINARY_NAME: &str = "omp.exe";
 
+/// OMP distribuído dentro do instalador (`resource_dir/omp/omp.exe`).
+///
+/// A configuração do Tauri só pode apontar para caminhos relativos ao build,
+/// então o caminho real é descoberto em tempo de execução, depois que o
+/// aplicativo sabe onde está instalado. `MICAHUB_OMP_PATH` continua vencendo,
+/// para desenvolvimento.
+static BUNDLED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registra o OMP empacotado no instalador. Chamado uma vez, no setup.
+pub fn set_bundled_path(path: PathBuf) {
+    let _ = BUNDLED.set(path);
+}
+
 /// Caminho do OMP configurado (variável de ambiente opcional para desenvolvimento).
 pub fn configured_path() -> PathBuf {
     env::var_os("MICAHUB_OMP_PATH")
         .map(PathBuf::from)
+        .or_else(|| BUNDLED.get().cloned())
         .unwrap_or_else(default_path)
 }
 
@@ -105,7 +120,7 @@ pub fn resolve(path: &Path) -> Result<Environment, String> {
     if !is_wrapper {
         if !path.is_file() {
             return Err(format!(
-                "Executável do OMP não encontrado em {configured}. Defina MICAHUB_OMP_PATH ou instale o OMP em %LOCALAPPDATA%\\omp."
+                "Executável do OMP não encontrado em {configured}. Reinstale o MicaHub ou defina MICAHUB_OMP_PATH."
             ));
         }
         return Ok(Environment {
@@ -139,7 +154,11 @@ pub fn resolve(path: &Path) -> Result<Environment, String> {
 
 /// Mesma ordem de busca usada por `omp.py` (`find_omp_binary`).
 fn find_omp_binary() -> Option<PathBuf> {
-    let mut candidates = vec![install_dir().join(BINARY_NAME)];
+    let mut candidates = Vec::new();
+    if let Some(bundled) = BUNDLED.get() {
+        candidates.push(bundled.clone());
+    }
+    candidates.push(install_dir().join(BINARY_NAME));
     if let Some(program_files) = env::var_os("ProgramFiles") {
         candidates.push(PathBuf::from(program_files).join(INSTALL_DIR).join(BINARY_NAME));
     }

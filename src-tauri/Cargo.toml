@@ -5,6 +5,13 @@ description = "MicaHub — interface gráfica para o OMP"
 authors = ["MicaHub"]
 edition = "2024"
 
+# Nome do executável instalado. O `name` do crate é minúsculo (regra do cargo);
+# o usuário precisa ver "MicaHub" no instalador, no atalho e no Gerenciador de
+# Tarefas.
+[[bin]]
+name = "MicaHub"
+path = "src/main.rs"
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
@@ -33,6 +40,7 @@ serde_yaml = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1", features = ["process", "io-util", "sync", "rt", "time"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

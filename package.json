@@ -8,6 +8,9 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "prepare:omp": "node scripts/prepare-omp.mjs",
+    "build:installer": "node scripts/build-installer.mjs",
+    "latest:json": "node scripts/make-latest-json.mjs",
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {

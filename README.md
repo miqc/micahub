@@ -64,13 +64,46 @@ npm install
 npm run tauri dev     # aplicativo com recarga da interface
 ```
 
-O caminho do executável é resolvido no backend: uma variável de ambiente, quando presente, ou o padrão definido no módulo de configuração do motor.
+O caminho do executável é resolvido no backend: `MICAHUB_OMP_PATH`, quando presente; senão o OMP empacotado no instalador; senão a instalação local em `%LOCALAPPDATA%\omp`.
 
 ```bash
 npm test              # testes da interface (node:test)
 cd src-tauri && cargo test --lib   # testes do backend
 npm run build         # tsc + vite build
 ```
+
+## Instalador (Windows)
+
+```bash
+npm run build:installer
+```
+
+O script copia o OMP para o pacote, compila, assina e gera
+`src-tauri/target/release/bundle/nsis/MicaHub_<versão>_x64-setup.exe` (e o
+`.sig` usado pelo updater). A versão vem de `package.json`, única fonte.
+
+A chave privada de assinatura fica fora do repositório, em
+`src-tauri/.tauri/micahub.key`; o `build:installer` a lê automaticamente.
+Para gerar uma nova: `npx tauri signer generate -w src-tauri/.tauri/micahub.key`
+(a chave pública correspondente vai em `plugins.updater.pubkey` do
+`tauri.conf.json`).
+
+## Publicando um release
+
+```bash
+npm run build:installer   # instalador + .sig
+npm run latest:json       # manifest do updater em .../bundle/nsis/latest.json
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+A tag dispara `.github/workflows/release.yml`, que recompila no CI e publica um
+rascunho com `MicaHub_<versão>_x64-setup.exe`, o `.sig` e o `latest.json`.
+O CI precisa dos segredos `TAURI_SIGNING_PRIVATE_KEY` (conteúdo do arquivo
+`.key`) e `MICAHUB_OMP_URL` (URL do `omp.exe` embarcado).
+
+Para publicar à mão, anexe ao release os três arquivos gerados localmente —
+o `latest.json` precisa estar no release, senão o updater não encontra a
+versão nova.
 
 ## Onde ficam os dados
 
@@ -80,6 +113,8 @@ npm run build         # tsc + vite build
 | `<projeto>/.micahub/workspaces/<chatId>/workspace.json` | Identidade da conversa e do workspace, entrada do preview |
 | `<projeto>/.micahub/workspaces/index.json` | Associação projeto → chat → workspace |
 | `<projeto>/.micahub/workspaces/<chatId>/workspace/.micahub/preview/` | Espelho somente leitura servido ao WebView2 |
-| `%APPDATA%/com.micahub.desktop/` | `projects.json`, `titles.json`, `library.json`, `providers.json` |
+| `%APPDATA%/com.micahub.desktop/` | `projects.json`, `titles.json`, `library.json`, `providers.json`, `models.json`, `preferences.json` |
 
 Os arquivos originais do projeto nunca são alterados pelo agente. O diretório `.micahub/` é gerado e fica fora do controle de versão.
+
+Nada disso fica na pasta de instalação (`%LOCALAPPDATA%\MicaHub`): atualizar, reinstalar ou desinstalar preserva projetos, conversas e credenciais. O desinstalador só apaga os dados do usuário se a caixa "delete app data" for marcada explicitamente.
