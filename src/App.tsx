@@ -1,6 +1,6 @@
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { Fragment, useEffect, useRef, useState } from "react";
-import { ActivityPanel } from "./components/ActivityPanel";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { PREVIEW_WIDTH, PreviewPanel } from "./components/PreviewPanel";
 import { Composer } from "./components/Composer";
 import { Conversation } from "./components/Conversation";
 import { Rail } from "./components/Rail";
@@ -9,20 +9,31 @@ import { TitleBar } from "./components/TitleBar";
 import { TodoBar } from "./components/TodoBar";
 import { UsagePanel } from "./components/UsagePanel";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { ModelsPanel } from "./components/ModelsPanel";
 import { LivePane } from "./components/LivePane";
 import { PaneHeader, Splitter } from "./components/SplitView";
 import { Welcome } from "./components/Welcome";
 import { Icon } from "./components/icons";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
+import { AgentStatus, type AgentPhase } from "./components/AgentStatus";
 import { basename, samePath } from "./lib/paths";
+import { isPreviewable } from "./lib/files";
+import type { TurnFile } from "./types";
 import { fadeIn, fadeUp } from "./lib/motion";
+import { useChatLibrary } from "./hooks/useChatLibrary";
 import { useProjects } from "./hooks/useProjects";
 import { useModelCost } from "./hooks/useModelCost";
+import { useModels } from "./hooks/useModels";
 import { inTauri, useOmpSession } from "./hooks/useOmpSession";
+import { usePreview } from "./hooks/usePreview";
+import { useSidebarWidth } from "./hooks/useSidebarWidth";
+
 import type { SessionSummary } from "./types";
 
 function App() {
-  const omp = useOmpSession();
+  const projects = useProjects();
+  const projectId = projects.active?.id ?? null;
+  const omp = useOmpSession(projectId);
   /**
    * Segunda sessão viva.
    *
@@ -30,12 +41,23 @@ function App() {
    * rodando mesmo quando o painel sai da tela (outra aba, modo foco, split
    * fechado). Desmontar o painel não pode interromper o agente.
    */
-  const side = useOmpSession(1);
-  const projects = useProjects();
-  const [activityOpen, setActivityOpen] = useState(false);
+  const side = useOmpSession(projectId, 1, false);
+  const library = useChatLibrary();
+  const models = useModels();
+  // Painel direito: cada conversa tem o próprio preview. A visibilidade é
+  // derivada da conversa ativa + preferência persistida no workspace; nunca
+  // acumulada. "Espiar" abre o painel manualmente e não é persistido.
+  const [peeking, setPeeking] = useState<string | null>(null);
+  // Largura do painel direito: persistida só na sessão, como os demais
+  // ajustes de layout (ordem dos painéis, divisão do split).
+  const [previewWidth, setPreviewWidth] = useState(PREVIEW_WIDTH);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  // Área principal: conversa, uso ou configurações. A lateral segue acessível.
-  const [view, setView] = useState<"chat" | "usage" | "settings">("chat");
+  // Largura do histórico: arrastável na borda e persistida entre execuções.
+  const sidebar = useSidebarWidth();
+  // Área principal: conversa, uso, modelos ou configurações. A lateral segue acessível.
+  const [view, setView] = useState<"chat" | "usage" | "models" | "settings">(
+    "chat",
+  );
   // Conversa aberta ao lado (somente leitura) e ordem dos painéis. Trocar de
   // lado é o que o arrasto do cabeçalho faz, como grupos de editores.
   const [beside, setBeside] = useState<SessionSummary | null>(null);
@@ -48,6 +70,7 @@ function App() {
   // Caminho já pedido ao slot 1: evita reiniciar o processo a cada render.
   const sideRequested = useRef<string | null>(null);
   const usageOpen = view === "usage";
+  const modelsOpen = view === "models";
   const settingsOpen = view === "settings";
   // Papel escolhido no composer. O OMP não informa o papel ativo em
   // `get_state`, então guardamos a escolha; trocar de modelo a descarta.
@@ -55,6 +78,21 @@ function App() {
   const streaming = omp.phase === "streaming";
   // Plano que sobrou de um turno interrompido não conta como execução.
   const planLive = streaming && !omp.planStale;
+
+  // Stack do MicaHub: o seletor do chat só mostra o que está nele. Enquanto o
+  // catálogo ainda não carregou, mantém a lista do OMP para não piscar vazio.
+  const stackKey = models.state?.stack.join("\u0000") ?? null;
+  const stackSet = useMemo(
+    () => new Set(models.state?.stack ?? []),
+    [stackKey],
+  );
+  const chatModels = useMemo(
+    () =>
+      models.state
+        ? omp.models.filter((model) => stackSet.has(model.id))
+        : omp.models,
+    [models.state, omp.models, stackSet],
+  );
 
   const currentModel =
     omp.models.find(
@@ -66,22 +104,81 @@ function App() {
   const selectedModel = currentModel
     ? `${currentModel.provider}::${currentModel.id}`
     : "";
-  // Diretório que o processo do OMP está usando de fato. A interface não
-  // assume que ele é o projeto selecionado: quando divergem, isso é mostrado.
+  // Diretório que o processo do OMP está usando de fato: o workspace da
+  // conversa. A interface não assume que ele é a raiz do projeto.
   const actualCwd = omp.launch?.workingDirectory ?? null;
-  // Diretório efetivo: o projeto escolhido ou, sem projeto, o padrão do OMP —
-  // mesma lógica do próprio OMP, que roda numa pasta padrão até você escolher.
+  // Sem projeto, o OMP roda na pasta padrão do ambiente (modo avulso).
   const fallbackCwd = omp.environment?.workingDirectory ?? null;
-  const effectiveCwd = projects.active?.path ?? fallbackCwd;
-  const directory = effectiveCwd ?? actualCwd;
+  // Chave da conversa: a identidade persistente do chat, não o arquivo de
+  // sessão nem o diretório.
+  const chatId = omp.chat?.chatId ?? null;
+  const chatKey = chatId;
+  // O hook fica aqui (e não no painel) para o rail saber se a conversa tem
+  // preview mesmo com o painel fechado; o painel só desenha o que ele devolve.
+  const preview = usePreview(projectId, chatId);
 
-  // Cada diretório tem seu histórico: o backend lista só as conversas do cwd
-  // em foco, como o `/resume` do OMP.
+  // O preview pertence a esta conversa quando os identificadores batem. Um
+  // evento atrasado de outro chat nunca abre o painel.
+  const ownsPreview =
+    preview.state.status !== "empty" &&
+    preview.state.chatId === chatId &&
+    (!projectId || preview.state.projectId === projectId);
+  const previewOpen = ownsPreview
+    ? !(omp.chat?.previewDismissed ?? false) || peeking === chatKey
+    : peeking === chatKey;
+
+  /** Fechar/abrir pelo usuário. Na conversa dona a escolha é persistida. */
+  const togglePreview = () => {
+    if (!ownsPreview) {
+      setPeeking((current) => (current === chatKey ? null : chatKey));
+      return;
+    }
+    if (previewOpen) {
+      setPeeking(null);
+      void omp.setPreviewDismissed(true);
+    } else {
+      void omp.setPreviewDismissed(false);
+    }
+  };
+
+  // Cada projeto tem seu histórico: o backend lista a raiz e os workspaces.
   useEffect(() => {
-    omp.setSessionsScope(effectiveCwd);
-  }, [effectiveCwd, omp.setSessionsScope]);
+    omp.setSessionsScope(projectId);
+  }, [projectId, omp.setSessionsScope]);
+
+  // Fim de turno: o backend já sincronizou o workspace e reivindicou o
+  // documento produzido; esta leitura garante que o painel reflita o estado
+  // mesmo que o evento tenha chegado antes de a conversa estar definida.
+  useEffect(() => {
+    if (omp.turnCount === 0) return;
+    void preview.sync();
+  }, [omp.turnCount, preview.sync]);
+
+  // Abrir o painel também sincroniza: ele pode ter sido fechado durante um
+  // turno e o último estado recebido ter sido o vazio.
+  useEffect(() => {
+    if (!previewOpen) return;
+    void preview.sync();
+  }, [previewOpen, preview.sync]);
 
   const visibleSessions = omp.sessions;
+
+  // Em janelas estreitas o histórico ao lado da conversa não cabe: a coluna
+  // recolhe sozinha ao cruzar o limite e nunca reabre sozinha — se o usuário
+  // a abrir nessa largura, a escolha dele prevalece até o limite ser cruzado
+  // de novo.
+  useEffect(() => {
+    const narrow = () => window.innerWidth < 900;
+    let wasNarrow = narrow();
+    if (wasNarrow) setSidebarOpen(false);
+    const onResize = () => {
+      const now = narrow();
+      if (now && !wasNarrow) setSidebarOpen(false);
+      wasNarrow = now;
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   /**
    * Troca de projeto: o processo é reiniciado no diretório do projeto e a
@@ -93,14 +190,14 @@ function App() {
     if (streaming || projects.busy) return;
     const next = await projects.activate(id);
     if (!next) return;
-    await omp.reconnect();
+    await omp.reconnect(id);
   };
 
   const pickProject = async () => {
     if (streaming) return;
     const next = await projects.pickAndAdd();
     if (!next) return;
-    await omp.reconnect();
+    await omp.reconnect(next.activeId);
   };
 
   /** Volta ao diretório padrão do OMP (sem projeto ativo). */
@@ -108,7 +205,7 @@ function App() {
     if (streaming || projects.busy || !projects.active) return;
     const next = await projects.deactivate();
     if (!next) return;
-    await omp.reconnect();
+    await omp.reconnect(null);
   };
 
   const removeProject = async (id: string) => {
@@ -116,15 +213,26 @@ function App() {
     const next = await projects.remove(id);
     if (!next || !wasActive) return;
     // Sem projeto ativo o agente volta ao diretório padrão do ambiente.
-    await omp.reconnect();
+    await omp.reconnect(null);
   };
 
   const openSession = async (summary: Parameters<typeof omp.openSession>[0]) => {
     // A mesma conversa não pode ficar dos dois lados: o painel ao lado fecha.
     if (beside && samePath(beside.path, summary.path)) setBeside(null);
+    // Fechar o painel não encerra o processo dele — ele continua com o arquivo
+    // da sessão aberto. Abrir a mesma conversa aqui com aquele processo vivo
+    // faria o OMP criar uma continuação (a conversa apareceria duas vezes).
+    if (samePath(side.session?.sessionFile ?? null, summary.path)) {
+      await side.stop();
+      sideRequested.current = null;
+    }
     await omp.openSession(summary);
     // Abrir uma conversa de outro workspace deixa o projeto coerente com ela.
-    const owner = projects.items.find((item) => samePath(item.path, summary.cwd));
+    // Sem reiniciar o OMP: o processo já subiu no diretório da conversa, e um
+    // `reconnect` aqui mataria a sessão recém-aberta e abriria outra vazia.
+    const owner = summary.projectId
+      ? projects.items.find((item) => item.id === summary.projectId)
+      : projects.items.find((item) => samePath(item.path, summary.cwd));
     if (owner && owner.id !== projects.active?.id) {
       await projects.activate(owner.id);
     }
@@ -177,6 +285,67 @@ function App() {
     },
   });
 
+  const reloadChatModels = async () => {
+    await Promise.all([
+      omp.reloadModels(),
+      side.connected ? side.reloadModels() : Promise.resolve(),
+    ]);
+  };
+
+  const toggleModel = async (id: string) => {
+    const next = await models.toggle(id);
+    if (!next) return;
+    // O OMP lê os modelos no start: reinicia com --resume para o stack valer
+    // já na sessão viva, dos dois painéis.
+    await reloadChatModels();
+  };
+
+  // O modelo atual pode ter saído do stack: troca para o primeiro disponível
+  // para o seletor e a sessão não ficarem num modelo fora do stack.
+  useEffect(() => {
+    if (!models.state || models.state.stack.length === 0) return;
+    if (!omp.connected || streaming) return;
+    const current = omp.session?.model;
+    if (!current || stackSet.has(current)) return;
+    const next = chatModels[0];
+    if (next) void omp.selectModel(next.provider, next.id);
+  }, [
+    chatModels,
+    models.state,
+    omp.connected,
+    omp.selectModel,
+    omp.session?.model,
+    stackSet,
+    streaming,
+  ]);
+
+  // Fase do turno quando nenhuma ferramenta está rodando: o status acima do
+  // campo de digitação acompanha o que o agente está fazendo de fato.
+  const liveMessage = omp.messages[omp.messages.length - 1];
+  const agentActive = streaming || omp.sending;
+  const agentPhase: AgentPhase = liveMessage?.text.trim()
+    ? "writing"
+    : liveMessage?.thinking?.trim()
+      ? "thinking"
+      : "waiting";
+  const turnStartedAt = liveMessage?.role === "assistant" ? liveMessage.at : null;
+
+  /**
+   * Abre um arquivo gerado pelo agente no Preview desta conversa.
+   *
+   * O caminho relativo ao workspace vem do backend; o Preview resolve o resto
+   * (entrada, espelho, revisão). Arquivos que ele não renderiza não chegam
+   * aqui — o cartão deles é informativo.
+   */
+  const openWorkspaceFile = async (file: TurnFile) => {
+    if (!isPreviewable(file.rel)) return;
+    await preview.setEntry(file.rel);
+    // Abrir um arquivo é um pedido explícito: o painel volta, mesmo que o
+    // usuário o tenha fechado antes nesta conversa.
+    if (omp.chat?.previewDismissed) void omp.setPreviewDismissed(false);
+    setPeeking(null);
+  };
+
   const composer = (
     <>
       {/* Plano fixado acima do campo, como no OMP: acompanhamento imediato. */}
@@ -184,7 +353,15 @@ function App() {
       <Composer
         disabled={!inTauri}
         streaming={streaming}
-        models={omp.models}
+        status={
+          <AgentStatus
+            entries={omp.activity}
+            active={agentActive}
+            phase={agentPhase}
+            startedAt={turnStartedAt}
+          />
+        }
+        models={chatModels}
         catalog={omp.catalog}
         roles={omp.roles}
         selectedModel={selectedModel}
@@ -221,21 +398,29 @@ function App() {
       <div className="flex h-full min-h-0 flex-col bg-ink-950 text-mist-100">
         <TitleBar
           title={modelLabel}
-          context={actualCwd ? basename(actualCwd) : null}
+          context={projects.active?.name ?? (actualCwd ? basename(actualCwd) : null)}
         />
 
         <div className="flex min-h-0 flex-1">
           <Rail
             phase={omp.phase}
             connected={omp.connected}
-            activityOpen={activityOpen}
-            activityCount={omp.activity.length}
-            onToggleActivity={() => setActivityOpen((value) => !value)}
+            previewOpen={previewOpen}
+            previewAvailable={
+              preview.state.status !== "empty" &&
+              preview.state.chatId === chatId
+            }
+            onTogglePreview={togglePreview}
             onNewSession={() => void omp.newSession()}
+            onOpenChat={() => setView("chat")}
             onStart={() => void omp.start()}
             usageOpen={usageOpen}
             onOpenUsage={() =>
               setView((current) => (current === "usage" ? "chat" : "usage"))
+            }
+            modelsOpen={modelsOpen}
+            onOpenModels={() =>
+              setView((current) => (current === "models" ? "chat" : "models"))
             }
             splitOpen={beside !== null}
             splitAvailable={side.session !== null}
@@ -255,20 +440,23 @@ function App() {
             onOpenSettings={() =>
               setView((current) => (current === "settings" ? "chat" : "settings"))
             }
+            sidebarOpen={sidebarOpen}
+            onToggleSidebar={() => setSidebarOpen((value) => !value)}
           />
 
           <Sidebar
             connected={omp.connected}
             open={sidebarOpen}
+            width={sidebar.width}
+            onWidthChange={sidebar.setWidth}
             onToggleOpen={() => setSidebarOpen((value) => !value)}
             activePath={omp.session?.sessionFile ?? null}
-            directory={directory}
             projectSwitcher={
               <ProjectSwitcher
                 items={projects.items}
                 active={projects.active}
                 fallbackCwd={fallbackCwd}
-                actualCwd={actualCwd}
+                actualCwd={projects.active?.path ?? actualCwd}
                 busy={projects.busy}
                 disabled={streaming}
                 onPick={() => void pickProject()}
@@ -284,15 +472,66 @@ function App() {
               />
             }
             sessions={visibleSessions}
+            categories={library.categories}
+            error={library.error}
+            onDismissError={library.dismissError}
             resuming={omp.resuming}
             onNewSession={() => void omp.newSession()}
             onOpenSession={(summary) => void openSession(summary)}
             backgroundPath={side.session?.sessionFile ?? null}
             backgroundBusy={side.phase === "streaming"}
+            busyPath={
+              streaming
+                ? (omp.session?.sessionFile ?? null)
+                : side.phase === "streaming"
+                  ? (side.session?.sessionFile ?? null)
+                  : null
+            }
             onOpenBeside={(summary) => {
               // Mesma conversa do painel ativo não vira cópia de si mesma.
               if (samePath(summary.path, omp.session?.sessionFile ?? null)) return;
               setBeside(summary);
+            }}
+            onRenameSession={(summary, title) =>
+              library.renameSession(summary.path, title)
+            }
+            onDeleteSession={async (summary) => {
+              // Painel que está nela precisa sair antes: no Windows o arquivo
+              // em uso pelo processo do OMP não pode ser excluído.
+              if (samePath(summary.path, omp.session?.sessionFile ?? null)) {
+                await omp.newSession();
+              }
+              if (samePath(summary.path, beside?.path ?? null)) {
+                setBeside(null);
+                await side.newSession();
+              }
+              if (
+                !(await library.deleteSession(
+                  summary.path,
+                  summary.projectId ?? projectId,
+                ))
+              )
+                return;
+              await omp.refreshSessions();
+            }}
+            onMoveSession={async (summary, category) => {
+              if (await library.setCategory(summary.path, category)) {
+                await omp.refreshSessions();
+              }
+            }}
+            onPinSession={async (summary) => {
+              // O estado vem do próprio resumo: fixar é o inverso do atual.
+              if (await library.setPinned(summary.path, !summary.pinned)) {
+                await omp.refreshSessions();
+              }
+            }}
+            onCreateCategory={(name) => library.createCategory(name)}
+            onRenameCategory={(id, name) => library.renameCategory(id, name)}
+            onDeleteCategory={async (id) => {
+              // As conversas da categoria voltam ao agrupamento por data.
+              if (!(await library.deleteCategory(id))) return false;
+              await omp.refreshSessions();
+              return true;
             }}
           />
 
@@ -394,6 +633,22 @@ function App() {
                     onOpenSettings={() => setView("settings")}
                   />
                 </motion.div>
+              ) : modelsOpen ? (
+                <motion.div
+                  key="models"
+                  variants={fadeIn}
+                  initial="hidden"
+                  animate="show"
+                  exit="exit"
+                  className="flex min-h-0 flex-1 flex-col"
+                >
+                  <ModelsPanel
+                    models={models}
+                    streaming={streaming}
+                    onToggle={(id) => void toggleModel(id)}
+                    onClose={() => setView("chat")}
+                  />
+                </motion.div>
               ) : settingsOpen ? (
                 <motion.div
                   key="settings"
@@ -439,6 +694,10 @@ function App() {
                                     <Conversation
                                       messages={omp.messages}
                                       activity={omp.activity}
+                                      turnActive={agentActive}
+                                      onOpenFile={(file) =>
+                                        void openWorkspaceFile(file)
+                                      }
                                     />
                                     {composer}
                                   </>
@@ -450,6 +709,7 @@ function App() {
                           ) : (
                             <LivePane
                               omp={side}
+                              availableModels={chatModels}
                               session={beside}
                               onActivate={() => {
                                 const target = beside;
@@ -492,19 +752,24 @@ function App() {
                   exit="exit"
                   className="flex min-h-0 flex-1 flex-col"
                 >
-                  <Conversation messages={omp.messages} activity={omp.activity} />
+                  <Conversation
+                    messages={omp.messages}
+                    activity={omp.activity}
+                    turnActive={agentActive}
+                    onOpenFile={(file) => void openWorkspaceFile(file)}
+                  />
                   {composer}
                 </motion.div>
               )}
             </AnimatePresence>
           </main>
 
-          <ActivityPanel
-            open={activityOpen}
-            activity={omp.activity}
-            todos={omp.session?.todos ?? []}
-            streaming={planLive}
-            onToggle={() => setActivityOpen((value) => !value)}
+          <PreviewPanel
+            preview={preview}
+            open={previewOpen}
+            width={previewWidth}
+            onWidthChange={setPreviewWidth}
+            onToggle={togglePreview}
           />
         </div>
       </div>

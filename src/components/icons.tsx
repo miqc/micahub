@@ -1,9 +1,11 @@
 import type { SVGProps } from "react";
 import {
   Activity,
+  ArrowDown,
   ArrowUp,
   Braces,
   Paperclip,
+  Pin,
   Check,
   ChevronDown,
   ChevronRight,
@@ -13,16 +15,28 @@ import {
   Folder,
   Layers,
   LoaderCircle,
+  Ellipsis,
+  Maximize2,
   MessagesSquare,
+  Minimize2,
+  Monitor,
+  MonitorPlay,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCw,
   Search,
   Settings2,
   Sparkles,
+  ExternalLink,
+  Smartphone,
   Square,
+  Star,
   SquareTerminal,
+  Tag,
+  Trash2,
   ChartColumn,
   Columns2,
   TriangleExclamationPoint,
@@ -47,6 +61,15 @@ const ICONS: Record<string, LucideIcon> = {
   "chevron-down": ChevronDown,
   "chevron-right": ChevronRight,
   "arrow-up": ArrowUp,
+  "arrow-down": ArrowDown,
+  pin: Pin,
+  preview: MonitorPlay,
+  monitor: Monitor,
+  phone: Smartphone,
+  reload: RotateCw,
+  external: ExternalLink,
+  expand: Maximize2,
+  collapse: Minimize2,
   stop: Square,
   check: Check,
   spark: Sparkles,
@@ -68,6 +91,11 @@ const ICONS: Record<string, LucideIcon> = {
   usage: ChartColumn,
   settings: Settings2,
   split: Columns2,
+  more: Ellipsis,
+  pencil: Pencil,
+  trash: Trash2,
+  tag: Tag,
+  star: Star,
 };
 
 export type IconName = keyof typeof ICONS;
@@ -96,38 +124,20 @@ export function Icon({
   );
 }
 
-/** Marca do MicaHub: losango em gradiente sutil. */
+/**
+ * Marca do MicaHub: a logo do aplicativo (`public/logo-micahub.png`), recortada
+ * em quadrado transparente. É a mesma arte do ícone da janela.
+ */
 export function BrandMark({ size = 18 }: { size?: number }) {
   return (
-    <svg
+    <img
+      src="/logo-micahub.png"
       width={size}
       height={size}
-      viewBox="0 0 20 20"
-      fill="none"
+      alt=""
       aria-hidden="true"
-    >
-      <rect
-        x="10"
-        y="1.6"
-        width="11.9"
-        height="11.9"
-        rx="3"
-        transform="rotate(45 10 1.6)"
-        fill="url(#brand-fill)"
-      />
-      <defs>
-        <linearGradient
-          id="brand-fill"
-          x1="4"
-          y1="3"
-          x2="16"
-          y2="17"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop stopColor="#8FF3BC" />
-          <stop offset="1" stopColor="#4FB980" />
-        </linearGradient>
-      </defs>
-    </svg>
+      draggable={false}
+      className="select-none object-contain"
+    />
   );
 }

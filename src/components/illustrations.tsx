@@ -160,32 +160,3 @@ export function EmptyHistoryArt({ className }: { className?: string }) {
     </svg>
   );
 }
-
-/** Atividade vazia: terminal ocioso esperando a primeira ferramenta. */
-export function EmptyActivityArt({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 120 84"
-      fill="none"
-      aria-hidden="true"
-      className={className}
-    >
-      <g
-        stroke="currentColor"
-        strokeWidth="1.3"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <rect x="22" y="22" width="66" height="42" rx="6" />
-        <path d="M22 32h66" opacity="0.45" />
-        <path d="M33 42l5 4-5 4" />
-        <path d="M44 50h12" opacity="0.5" />
-        <path d="M94 22l10 10M104 22l-10 10" className="text-accent" opacity="0.75" />
-      </g>
-      <g className="text-accent" fill="currentColor">
-        <circle cx="30" cy="27" r="1.5" opacity="0.55" />
-        <circle cx="36" cy="27" r="1.5" opacity="0.35" />
-      </g>
-    </svg>
-  );
-}
