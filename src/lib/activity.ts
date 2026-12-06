@@ -117,6 +117,24 @@ export function toolsSince(
   return entries.filter((entry) => entry.kind === "tool" && entry.startedAt >= since);
 }
 
+/** Ferramentas que viram bloco na conversa (o plano tem painel próprio). */
+export function traceEntries(entries: ActivityEntry[]): ActivityEntry[] {
+  return entries.filter(
+    (entry) => entry.kind === "tool" && entry.name !== "todo",
+  );
+}
+
+/** Última operação ainda em execução (ou `null`). */
+export function runningActivity(
+  entries: ActivityEntry[],
+): ActivityEntry | null {
+  const trace = traceEntries(entries);
+  for (let index = trace.length - 1; index >= 0; index -= 1) {
+    if (trace[index].status === "running") return trace[index];
+  }
+  return null;
+}
+
 export function countStatus(
   entries: ActivityEntry[],
   status: ActivityEntry["status"],

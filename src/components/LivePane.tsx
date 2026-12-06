@@ -6,7 +6,7 @@ import { Welcome } from "./Welcome";
 import { Icon } from "./icons";
 import { useModelCost } from "../hooks/useModelCost";
 import type { useOmpSession } from "../hooks/useOmpSession";
-import type { SessionSummary } from "../types";
+import type { ModelInfo, SessionSummary } from "../types";
 
 /**
  * Segunda conversa viva, em painel próprio.
@@ -17,6 +17,7 @@ import type { SessionSummary } from "../types";
  */
 export function LivePane({
   omp,
+  availableModels,
   session,
   onClose,
   onActivate,
@@ -24,6 +25,8 @@ export function LivePane({
 }: {
   /** Sessão viva do slot 1 — criada na tela, não aqui, para sobreviver ao desmonte. */
   omp: ReturnType<typeof useOmpSession>;
+  /** Interseção do catálogo do OMP com o stack do MicaHub. */
+  availableModels: ModelInfo[];
   session: SessionSummary;
   onClose: () => void;
   /** Traz esta conversa para o painel principal (o painel ao lado fecha). */
@@ -56,7 +59,7 @@ export function LivePane({
     <Composer
       disabled={!omp.connected}
       streaming={streaming}
-      models={omp.models}
+      models={availableModels}
       catalog={omp.catalog}
       roles={omp.roles}
       selectedModel={selectedModel}
@@ -84,7 +87,7 @@ export function LivePane({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-ink-950">
       <PaneHeader
         title={session.title}
-        subtitle={session.cwd}
+        subtitle={session.projectName ?? session.cwd}
         {...dragProps}
         actions={
           <>
@@ -129,7 +132,11 @@ export function LivePane({
       >
         {hasConversation ? (
           <>
-            <Conversation messages={omp.messages} activity={omp.activity} />
+            <Conversation
+              messages={omp.messages}
+              activity={omp.activity}
+              turnActive={omp.phase === "streaming" || omp.sending}
+            />
             {composer}
           </>
         ) : (

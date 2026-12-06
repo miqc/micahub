@@ -53,6 +53,12 @@ export function classifyTool(name: string, args: unknown): ToolBlock {
         target: text,
       };
     }
+    case "eval":
+      return {
+        kind: "code",
+        title: "Executar código",
+        target: oneLine(pick(args, ["code", "script", "source"]) ?? ""),
+      };
     case "write":
     case "create":
       return {
@@ -123,6 +129,69 @@ export function classifyTool(name: string, args: unknown): ToolBlock {
 }
 
 /**
+ * O que o agente está fazendo agora, em uma linha.
+ *
+ * A fonte primária é a intenção que o próprio agente declarou na chamada
+ * (`i`/`intent`) — é dela que o OMP monta o status que o usuário vê na
+ * interface dele ("Asking vision about nav position"). Sem intenção, o texto é
+ * derivado do nome e dos argumentos, sem inventar nada.
+ */
+export function toolStatus(
+  name: string,
+  args: unknown,
+  block: ToolBlock,
+): string {
+  const intent = pick(args, ["i", "intent"]);
+  if (intent) return oneLine(intent, 120);
+
+  // `read` de imagem com pergunta (`?q=`) consulta o modelo de visão.
+  if (name === "read" || name === "view") {
+    const raw = pick(args, ["path", "file_path", "url"]) ?? "";
+    const questionAt = raw.indexOf("?q=");
+    if (questionAt !== -1) {
+      const file = raw.slice(0, questionAt).split(/[\\/]/).pop() ?? "";
+      return file ? `Consultando visão sobre ${file}` : "Consultando visão";
+    }
+  }
+
+  const target = block.target;
+  const withTarget = (verb: string) => (target ? `${verb} ${target}` : verb);
+  switch (name) {
+    case "bash":
+    case "shell":
+    case "exec":
+      return "Executando comando";
+    case "read":
+    case "view":
+      return withTarget("Lendo");
+    case "write":
+    case "create":
+      return withTarget("Criando");
+    case "edit":
+    case "apply_patch":
+    case "ast_edit":
+      return withTarget("Editando");
+    case "grep":
+    case "search":
+    case "glob":
+      return withTarget("Buscando");
+    case "web_search":
+    case "fetch":
+    case "web_fetch":
+      return withTarget("Consultando a web");
+    case "task":
+    case "agent":
+      return withTarget("Acionando subagente");
+    case "todo":
+      return "Atualizando plano";
+    case "lsp":
+      return withTarget("Analisando código");
+    default:
+      return block.title;
+  }
+}
+
+/**
  * Concatena saída incremental.
  *
  * O OMP manda `partialResult` cumulativo na maioria dos casos, mas eventos
@@ -156,13 +225,25 @@ export function blockState(
   }
 }
 
-/** Duração legível; `null` enquanto a operação não terminou. */
+/**
+ * Duração legível; `null` enquanto a operação não terminou.
+ *
+ * Quando o OMP mede o tempo da própria operação (`details.wallTimeMs`), esse
+ * número manda: ele não inclui a latência entre o evento e a interface.
+ */
 export function blockDuration(
-  entry: Pick<ActivityEntry, "startedAt" | "endedAt">,
+  entry: Pick<ActivityEntry, "startedAt" | "endedAt" | "durationMs">,
 ): string | null {
   if (!entry.endedAt) return null;
-  const ms = Math.max(0, entry.endedAt - entry.startedAt);
-  if (ms < 1000) return `${ms}ms`;
+  const measured =
+    typeof entry.durationMs === "number" &&
+    Number.isFinite(entry.durationMs) &&
+    entry.durationMs >= 0
+      ? entry.durationMs
+      : null;
+  const ms = Math.max(0, measured ?? entry.endedAt - entry.startedAt);
+  // Sub-segundo arredonda: `146.9ms` não é uma medida que o usuário leia.
+  if (ms < 1000) return `${Math.round(ms)}ms`;
   const seconds = ms / 1000;
   if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
   const minutes = Math.floor(seconds / 60);

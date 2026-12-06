@@ -1,22 +1,23 @@
-import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { inTauri } from "../hooks/useOmpSession";
+import { AnimatePresence, motion } from "motion/react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { quick, swap } from "../lib/motion";
-import type {
-  ImageAttachment,
-  ModelDaily,
-  ModelEntry,
-  ModelInfo,
-} from "../types";
+import { basename } from "../lib/paths";
+import type { ImageAttachment, ModelDaily, ModelEntry, ModelInfo } from "../types";
 import { Icon } from "./icons";
-import { formatCost } from "../lib/usage";
 import { ModelPicker } from "./ModelPicker";
 import { ThinkingPicker } from "./ThinkingPicker";
 import { ModePicker } from "./ModePicker";
 
 const MAX_HEIGHT = 220;
+const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "webp"];
+
+function errorText(error: unknown) {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
 
 /** Percentual de contexto usado, limitado à faixa 0–100 para a barra. */
 function clampPercent(value: number | null | undefined) {
@@ -29,6 +30,7 @@ function clampPercent(value: number | null | undefined) {
 export function Composer({
   disabled,
   streaming,
+  status,
   models,
   selectedModel,
   thinkingLevel,
@@ -47,6 +49,12 @@ export function Composer({
 }: {
   disabled: boolean;
   streaming: boolean;
+  /**
+   * Linha de status do turno, desenhada dentro da mesma coluna do campo.
+   * Fica aqui (e não no chamador) para o texto alinhar com o composer em
+   * qualquer largura de janela.
+   */
+  status?: ReactNode;
   models: ModelInfo[];
   selectedModel: string;
   /** Nível de raciocínio efetivo do modelo atual. */
@@ -58,8 +66,9 @@ export function Composer({
   /** Papel → modelo, como está na config do OMP. */
   roles: Record<string, string>;
   contextUsed?: number | null;
-  /** Custo de hoje do modelo selecionado, quando a conta permite saber. */
+  /** Custo de hoje do modelo em uso; `null` quando o provedor não informa. */
   dailyCost?: ModelDaily | null;
+  /** Imagens anexadas à mensagem, no formato que o OMP aceita. */
   onSend: (text: string, images: ImageAttachment[]) => void;
   onAbort: () => void;
   onSelectModel: (provider: string, modelId: string) => void;
@@ -72,6 +81,7 @@ export function Composer({
   const [value, setValue] = useState("");
   const [focused, setFocused] = useState(false);
   const [images, setImages] = useState<ImageAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -88,54 +98,49 @@ export function Composer({
     onSend(trimmed, images);
     setValue("");
     setImages([]);
+    setAttachError(null);
   };
 
-  /** Abre o explorador nativo e anexa as imagens escolhidas. */
-  const attach = async () => {
-    if (!inTauri || disabled) return;
+  /** Abre o seletor nativo e lê as imagens como base64, formato do OMP. */
+  const pickImages = async () => {
+    if (disabled || streaming || attaching) return;
     setAttachError(null);
+    setAttaching(true);
     try {
       const picked = await open({
         multiple: true,
-        title: "Anexar imagens",
-        filters: [
-          { name: "Imagens", extensions: ["png", "jpg", "jpeg", "gif", "webp"] },
-        ],
+        directory: false,
+        title: "Anexar imagem",
+        filters: [{ name: "Imagens", extensions: IMAGE_EXTENSIONS }],
       });
-      const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(
-        (item): item is string => typeof item === "string",
-      );
+      const paths = typeof picked === "string" ? [picked] : (picked ?? []);
       if (paths.length === 0) return;
-
-      const loaded: ImageAttachment[] = [];
-      for (const path of paths) {
-        const file = await invoke<{ data: string; mimeType: string }>(
-          "read_image",
-          { path },
-        );
-        loaded.push({
-          ...file,
-          name: path.split(/[\\/]/).pop() ?? path,
-        });
-      }
+      const loaded = await Promise.all(
+        paths.map(async (path) => {
+          const image = await invoke<{ data: string; mimeType: string }>(
+            "read_image",
+            { path },
+          );
+          return { ...image, name: basename(path) };
+        }),
+      );
       setImages((prev) => [...prev, ...loaded]);
     } catch (reason) {
-      setAttachError(
-        typeof reason === "string" ? reason : "Falha ao anexar a imagem.",
-      );
+      setAttachError(errorText(reason));
+    } finally {
+      setAttaching(false);
     }
   };
 
   const used = clampPercent(contextUsed);
   const canSend =
-    !disabled &&
-    !streaming &&
-    (value.trim().length > 0 || images.length > 0);
+    !disabled && !streaming && (value.trim().length > 0 || images.length > 0);
   const typing = focused && value.trim().length > 0;
 
   return (
     <div className="shrink-0 px-6 pb-4">
       <div className="mx-auto w-full max-w-[780px]">
+        {status}
         {/* `layout`: quando o campo cresce ou é limpo, a altura acompanha em vez
             de saltar. Só a caixa externa anima; o texto não é reanimado. */}
         <motion.div
@@ -156,62 +161,68 @@ export function Composer({
           <AnimatePresence initial={false}>
             {images.length > 0 ? (
               <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: "auto" }}
-                exit={{ opacity: 0, height: 0 }}
+                key="attachments"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
                 className="overflow-hidden"
               >
-                <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
+                <div className="flex flex-wrap gap-2 px-3 pt-3">
                   {images.map((image, index) => (
-                    <span
+                    <motion.div
                       key={`${image.name}-${index}`}
-                      className="flex items-center gap-1.5 rounded-[8px] border border-white/[0.08] bg-ink-800 py-1 pl-1 pr-1.5"
+                      layout
+                      initial={{ opacity: 0, scale: 0.94 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={{ opacity: 0, scale: 0.94 }}
+                      transition={quick}
+                      className="group/attach relative h-14 w-14 shrink-0"
                     >
                       <img
                         src={`data:${image.mimeType};base64,${image.data}`}
                         alt={image.name}
-                        className="h-7 w-7 rounded-[5px] object-cover"
+                        title={image.name}
+                        className="h-full w-full rounded-[8px] border border-white/[0.07] object-cover"
                       />
-                      <span className="max-w-[140px] truncate text-[10.5px] text-mist-300">
-                        {image.name}
-                      </span>
                       <button
                         type="button"
                         onClick={() =>
                           setImages((prev) =>
-                            prev.filter((_, item) => item !== index),
+                            prev.filter((_, position) => position !== index),
                           )
                         }
+                        title={`Remover ${image.name}`}
                         aria-label={`Remover ${image.name}`}
-                        className="flex h-4 w-4 items-center justify-center rounded text-mist-500 transition-colors hover:bg-white/[0.08] hover:text-mist-100"
+                        className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-white/[0.12] bg-ink-800 text-mist-300 opacity-0 transition hover:bg-ink-700 hover:text-mist-100 focus-visible:opacity-100 group-hover/attach:opacity-100"
                       >
-                        <Icon name="close" size={9} />
+                        <Icon name="close" size={9} strokeWidth={2.2} />
                       </button>
-                    </span>
+                    </motion.div>
                   ))}
                 </div>
               </motion.div>
             ) : null}
           </AnimatePresence>
 
+          {attachError ? (
+            <p role="alert" className="px-4 pt-2.5 text-2xs text-red-300">
+              {attachError}
+            </p>
+          ) : null}
+
           <textarea
             ref={areaRef}
             value={value}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
+            onChange={(event) => setValue(event.target.value)}
             onKeyDown={(event) => {
-              // Enter envia; Shift+Enter quebra linha. `isComposing` protege
-              // teclados de composição (acentos, japonês) de enviar no meio.
-              if (
-                event.key === "Enter" &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
-              ) {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 submit();
               }
             }}
-            onChange={(event) => setValue(event.target.value)}
             rows={1}
             disabled={disabled}
             spellCheck={false}
@@ -225,9 +236,7 @@ export function Composer({
             className="block max-h-[220px] w-full resize-none bg-transparent px-4 pb-2.5 pt-3.5 text-[13.5px] leading-[1.6] text-mist-100 outline-none placeholder:text-mist-500 disabled:cursor-not-allowed"
           />
 
-          {/* Em painel estreito (modo dividido) os seletores quebram linha em
-              vez de empurrar a largura da conversa. */}
-          <div className="flex min-w-0 flex-wrap items-center gap-1 border-t border-white/[0.05] px-2 py-1.5">
+          <div className="flex items-center gap-1 border-t border-white/[0.05] px-2 py-1.5">
             <ModelPicker
               models={models}
               catalog={catalog}
@@ -254,28 +263,13 @@ export function Composer({
               onSelect={onSelectRole}
             />
 
-            {dailyCost ? (
-              <span
-                title={`Hoje com ${dailyCost.label}: ${formatCost(
-                  dailyCost.cost,
-                )} em ${dailyCost.requests} ${
-                  dailyCost.requests === 1 ? "requisição" : "requisições"
-                }. Todos os modelos hoje: ${formatCost(dailyCost.dayCost)}.`}
-                className="hidden h-7 shrink-0 items-center gap-1.5 rounded-[10px] px-2 text-2xs text-mist-400 transition-colors hover:bg-white/[0.04] hover:text-mist-200 sm:flex"
-              >
-                <Icon name="usage" size={12} className="shrink-0 text-accent/70" />
-                <span className="tabular-nums">
-                  hoje {formatCost(dailyCost.cost)}
-                </span>
-              </span>
-            ) : null}
 
             {used !== null ? (
               <span
                 title="Contexto usado nesta sessão"
-                className="ml-1 hidden h-7 shrink-0 items-center gap-2 rounded-[10px] px-2 text-2xs tabular-nums text-mist-500 lg:flex"
+                className="ml-1 hidden h-7 shrink-0 items-center gap-2 rounded-[10px] px-2 text-[11px] text-mist-500 xl:flex"
               >
-                <span className="h-2 w-24 overflow-hidden rounded-full bg-white/[0.08]">
+                <span className="h-1.5 w-16 overflow-hidden rounded-full bg-white/[0.08]">
                   <span
                     className={`block h-full rounded-full ${
                       used > 85 ? "bg-amber-400/80" : "bg-accent/70"
@@ -284,6 +278,19 @@ export function Composer({
                   />
                 </span>
                 {Math.round(used)}%
+              </span>
+            ) : null}
+
+            {dailyCost && dailyCost.cost > 0 ? (
+              <span
+                title={`Custo de hoje neste modelo (${dailyCost.requests} requisições)`}
+                className="hidden h-7 shrink-0 items-center gap-1.5 rounded-[10px] px-2 text-2xs text-mist-500 xl:flex"
+              >
+                <Icon name="usage" size={12} className="shrink-0" />
+                {dailyCost.cost.toLocaleString("pt-BR", {
+                  style: "currency",
+                  currency: "USD",
+                })}
               </span>
             ) : null}
 
@@ -309,20 +316,20 @@ export function Composer({
                 ) : null}
               </AnimatePresence>
 
-              {/* Anexo ao lado do envio, com a mesma forma do botão de enviar. */}
-              <motion.button
+              <button
                 type="button"
-                onClick={() => void attach()}
-                disabled={disabled || streaming}
-                aria-label="Anexar imagem"
+                onClick={() => void pickImages()}
+                disabled={disabled || streaming || attaching}
                 title="Anexar imagem"
-                whileHover={disabled || streaming ? undefined : { scale: 1.05 }}
-                whileTap={disabled || streaming ? undefined : { scale: 0.94 }}
-                transition={quick}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-white/[0.09] text-mist-300 transition-colors hover:border-white/[0.18] hover:bg-white/[0.05] hover:text-mist-100 disabled:cursor-default disabled:opacity-40"
+                aria-label="Anexar imagem"
+                className="flex h-8 w-8 items-center justify-center rounded-[10px] border border-white/[0.09] bg-ink-850 text-mist-400 transition hover:border-white/[0.16] hover:bg-ink-800 hover:text-mist-200 disabled:cursor-default disabled:opacity-40"
               >
-                <Icon name="plus" size={14} strokeWidth={2} />
-              </motion.button>
+                {attaching ? (
+                  <Icon name="spinner" size={13} className="animate-spin-slow" />
+                ) : (
+                  <Icon name="attach" size={14} strokeWidth={1.8} />
+                )}
+              </button>
 
               {/* O mesmo espaço alterna entre enviar e parar: o botão troca
                   com um scale curto, sem o layout pular. */}
@@ -374,20 +381,6 @@ export function Composer({
             </div>
           </div>
         </motion.div>
-
-        <AnimatePresence initial={false}>
-          {attachError ? (
-            <motion.p
-              initial={{ opacity: 0, y: -2 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0 }}
-              className="mt-1.5 flex items-center gap-1.5 text-[10.5px] text-amber-300/90"
-            >
-              <Icon name="warning" size={10} className="shrink-0" />
-              {attachError}
-            </motion.p>
-          ) : null}
-        </AnimatePresence>
       </div>
     </div>
   );

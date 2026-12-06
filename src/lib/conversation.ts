@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   FileChange,
   SessionHistoryMessage,
+  TurnFile,
 } from "../types";
 
 /**
@@ -24,6 +25,8 @@ export type TurnSummary = {
   activity?: ActivityEntry[];
   /** Início do turno: só a resposta nascida depois dele recebe o resumo. */
   startedAt?: number | null;
+  /** Arquivos que o turno criou/alterou, para os cartões de anexo. */
+  files?: TurnFile[];
 };
 
 /** Mensagem ao vivo: o balão que recebe os deltas antes do `message_end`. */
@@ -202,6 +205,10 @@ export function settleTurn(
       summary.activity && summary.activity.length > 0
         ? summary.activity
         : message.turnActivity,
+    files:
+      summary.files && summary.files.length > 0
+        ? summary.files
+        : message.files,
   };
   return next;
 }
@@ -281,6 +288,8 @@ export function historyMessages(
         : null,
       streaming: false,
       at: message.at ? Date.parse(message.at) || Date.now() : Date.now(),
+      // Cartões de anexo do turno, quando o MicaHub os registrou.
+      files: message.files && message.files.length > 0 ? message.files : undefined,
     };
   });
 }

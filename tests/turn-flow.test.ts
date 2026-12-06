@@ -73,7 +73,7 @@ test("turno completo: deltas, ferramenta, mensagem final e resumo", () => {
 
   // Ferramenta em execução, com atualização parcial.
   sim = toolStart(sim, "call-1", 1_200);
-  sim.activity = patchActivity(sim.activity, "call-1", { preview: "vite build" });
+  sim.activity = patchActivity(sim.activity, "call-1", { output: "vite build" });
   sim.activity = patchActivity(sim.activity, "call-1", {
     status: "done",
     endedAt: 2_200,
@@ -121,6 +121,46 @@ test("turno completo: deltas, ferramenta, mensagem final e resumo", () => {
   assert.equal(turnTools.length, 1);
   assert.equal(turnTools[0].status, "done");
   assert.equal(turnTools[0].label, "Executar comando");
+});
+
+test("arquivos do turno viram cartões na resposta", () => {
+  let sim: Sim = { messages: [], activity: [], changes: [] };
+  sim = startTurn(sim, "gere o atestado", 1_000);
+
+  // `prompt_result` carrega os arquivos que o backend detectou no workspace —
+  // inclusive os criados por comando de shell, sem ferramenta de escrita.
+  sim.messages = settleTurn(sim.messages, {
+    workedMs: 2_000,
+    aborted: false,
+    startedAt: 1_000,
+    files: [
+      {
+        path: "C:/ws/atestado.pdf",
+        rel: "atestado.pdf",
+        op: "create",
+        size: 1024,
+      },
+    ],
+  });
+
+  const answer = sim.messages[sim.messages.length - 1];
+  assert.equal(answer.files?.length, 1);
+  assert.equal(answer.files?.[0].rel, "atestado.pdf");
+});
+
+test("turno sem arquivos não apaga os cartões já registrados", () => {
+  let sim: Sim = { messages: [], activity: [], changes: [] };
+  sim = startTurn(sim, "gere o atestado", 1_000);
+  const file = {
+    path: "C:/ws/atestado.pdf",
+    rel: "atestado.pdf",
+    op: "create",
+    size: 10,
+  };
+  sim.messages = settleTurn(sim.messages, { files: [file], startedAt: 1_000 });
+  // Uma releitura do turno (sem arquivos) preserva o que já foi registrado.
+  sim.messages = settleTurn(sim.messages, { workedMs: 5_000, startedAt: 1_000 });
+  assert.equal(sim.messages[sim.messages.length - 1].files?.length, 1);
 });
 
 test("turno interrompido antes do primeiro token não deixa bolha fantasma", () => {
