@@ -1,30 +1,44 @@
 mod inferhub;
+mod library;
+mod models;
 mod omp;
+mod preview;
 mod projects;
 mod providers;
 mod titles;
+mod workspaces;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::{Manager, State};
 
-use omp::{sessions, Bridge, Environment, Launch, SessionHistory, SessionSummary};
+use library::{ChatCategory, LibraryStore};
+use omp::{sessions, Bridge, Environment, SessionHistory, SessionSummary};
+use preview::{PreviewState, PreviewWorkspace};
 use projects::{ProjectsState, ProjectsStore};
 use titles::TitlesStore;
 use inferhub::{Client as InferHubClient, ModelDaily, UsageReport};
+use models::{ModelsState, ModelsStore};
 use providers::ProvidersStore;
+use workspaces::{ChatLaunch, ChatView, WorkspaceManager};
 
 type Projects<'a> = State<'a, Arc<ProjectsStore>>;
 type Titles<'a> = State<'a, Arc<TitlesStore>>;
-/// Título da conversa: o gerado (se houver) vence o derivado da mensagem.
-fn with_generated_title(
+type Library<'a> = State<'a, Arc<LibraryStore>>;
+type Workspaces<'a> = State<'a, Arc<WorkspaceManager>>;
+/// Aplica o que é do MicaHub sobre o resumo lido do arquivo do OMP: o nome
+/// escolhido/gerado (que vence o derivado da mensagem) e a categoria.
+fn decorate(
     titles: &TitlesStore,
+    library: &LibraryStore,
     mut summary: SessionSummary,
 ) -> SessionSummary {
     if let Some(title) = titles.get(&summary.path) {
         summary.title = title;
     }
+    summary.category = library.category_of(&summary.path);
+    summary.pinned = library.is_pinned(&summary.path);
     summary
 }
 
@@ -53,6 +67,7 @@ fn bridge_of(bridges: &Bridges, slot: Option<u8>) -> Arc<Bridge> {
 
 type Providers<'a> = State<'a, Arc<ProvidersStore>>;
 type InferHub<'a> = State<'a, Arc<InferHubClient>>;
+type Models<'a> = State<'a, Arc<ModelsStore>>;
 
 /// Situação de um provedor configurado: e-mail da conta, saldo e problema.
 #[derive(serde::Serialize)]
@@ -177,6 +192,64 @@ async fn inferhub_usage(
     .await
 }
 
+/// Catálogo InferHub + stack atual, como está em cache no disco.
+#[tauri::command]
+fn models_state(store: Models<'_>) -> ModelsState {
+    store.state()
+}
+
+/// Busca a página oficial de preços e atualiza o catálogo em cache.
+///
+/// `force=false` respeita o TTL: a interface chama isso na abertura e o cache
+/// evita baixar 1,5 MB a cada foco. Falha de rede/formato não altera o cache.
+#[tauri::command]
+async fn models_sync(
+    store: Models<'_>,
+    providers: Providers<'_>,
+    bridges: State<'_, Arc<Bridges>>,
+    force: bool,
+) -> Result<ModelsState, String> {
+    if !force && store.is_fresh() {
+        return Ok(store.state());
+    }
+    let (catalog, source) = models::fetch_catalog().await?;
+    store.commit_catalog(catalog, source)?;
+    let environment = bridge_of(&bridges, None).environment()?;
+    let key = providers.key_of("inferhub");
+    match store.apply_to_omp(&environment.executable, key.as_deref()) {
+        Ok(_) => store.set_warning(None),
+        Err(error) => store.set_warning(Some(format!(
+            "Catálogo atualizado, mas o models.yml do OMP não foi atualizado: {error}"
+        ))),
+    }
+    Ok(store.state())
+}
+
+/// Define o stack e reflete os modelos em `providers.inferhub.models` do OMP.
+#[tauri::command]
+fn models_set_stack(
+    store: Models<'_>,
+    providers: Providers<'_>,
+    bridges: State<'_, Arc<Bridges>>,
+    ids: Vec<String>,
+) -> Result<ModelsState, String> {
+    store.set_stack(ids)?;
+    let environment = bridge_of(&bridges, None).environment()?;
+    let key = providers.key_of("inferhub");
+    store.apply_to_omp(&environment.executable, key.as_deref())?;
+    store.set_warning(None);
+    Ok(store.state())
+}
+
+/// Substitui os favoritos do catálogo (persistidos junto do stack).
+#[tauri::command]
+fn models_set_favorites(
+    store: Models<'_>,
+    keys: Vec<String>,
+) -> Result<ModelsState, String> {
+    store.set_favorites(keys)
+}
+
 /// Pede um título ao modelo, em segundo plano, para a conversa informada.
 ///
 /// Roda uma única vez por conversa; se já existe título para a mesma mensagem
@@ -258,22 +331,128 @@ fn get_environment(
     bridge_of(&bridges, slot).environment()
 }
 
-/// Inicia o OMP no diretório do projeto ativo.
+/// Caminho de um projeto cadastrado. A interface envia o id; o backend é quem
+/// resolve e valida o diretório.
+fn project_root(store: &ProjectsStore, project_id: &str) -> Result<PathBuf, String> {
+    store.path_of(project_id).map(PathBuf::from)
+}
+
+/// A identidade pública do projeto é o id cadastrado, não o caminho canônico
+/// do workspace (que pode diferir em links simbólicos).
+fn chat_with_project(mut chat: ChatView, project_id: &str) -> ChatView {
+    chat.project_id = project_id.to_string();
+    chat
+}
+
+/// Conversa ativa persistida do projeto (a última aberta).
+#[tauri::command]
+async fn chat_active(
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: String,
+) -> Result<Option<ChatView>, String> {
+    let root = project_root(&store, &project_id)?;
+    Ok(workspaces
+        .active_chat(&root)
+        .await?
+        .map(|chat| chat_with_project(chat, &project_id)))
+}
+
+/// Preferência de abrir/fechar o preview, gravada no workspace da conversa.
+#[tauri::command]
+async fn chat_set_preview_dismissed(
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: String,
+    chat_id: String,
+    dismissed: bool,
+) -> Result<ChatView, String> {
+    let root = project_root(&store, &project_id)?;
+    Ok(chat_with_project(
+        workspaces
+            .set_preview_dismissed(&root, &chat_id, dismissed)
+            .await?,
+        &project_id,
+    ))
+}
+
+/// Inicia (ou retoma) o OMP no workspace da conversa.
 ///
-/// O caminho vem do cadastro de projetos, nunca da interface: assim uma sessão
-/// só roda dentro de um workspace que o usuário registrou explicitamente.
+/// O caminho vem do índice de workspaces, nunca da interface: a conversa é
+/// validada contra o projeto antes de virar `cwd`.
 #[tauri::command]
 async fn omp_start(
     bridges: State<'_, Arc<Bridges>>,
     store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: Option<String>,
+    chat_id: Option<String>,
     auto_approve: bool,
     slot: Option<u8>,
-) -> Result<Launch, String> {
+) -> Result<ChatLaunch, String> {
     let bridge = bridge_of(&bridges, slot);
-    let cwd = store.active_path()?;
-    bridge
-        .start(auto_approve, cwd.as_deref().map(Path::new))
-        .await
+    let project_key = project_id.clone();
+    let chat = match (project_id, chat_id) {
+        (Some(project_id), Some(chat_id)) => {
+            let root = project_root(&store, &project_id)?;
+            let chat = workspaces.chat(&root, &chat_id).await?;
+            // Uma sessão já existente precisa apontar para o workspace dela
+            // antes de o OMP subir (continuações e dados antigos).
+            Some(match chat.session_file.as_deref() {
+                Some(session) if Path::new(session).is_file() => {
+                    workspaces
+                        .bind_session(&root, &chat_id, Path::new(session))
+                        .await?
+                }
+                _ => workspaces.activate_chat(&root, &chat_id).await?,
+            })
+        }
+        (None, None) => None,
+        _ => return Err("Projeto e conversa precisam ser informados juntos.".into()),
+    };
+    let chat = match (chat, project_key.as_deref()) {
+        (Some(chat), Some(project_id)) => Some(chat_with_project(chat, project_id)),
+        (chat, _) => chat,
+    };
+    bridge.set_chat(chat.clone());
+    let launch = match &chat {
+        Some(chat) => match chat.session_file.as_deref() {
+            Some(session) if Path::new(session).is_file() => {
+                bridge
+                    .resume(Path::new(session), Some(chat), auto_approve, false, None)
+                    .await?
+            }
+            _ => bridge.start(auto_approve, Some(chat)).await?,
+        },
+        None => bridge.start(auto_approve, None).await?,
+    };
+    Ok(ChatLaunch { chat, launch })
+}
+
+/// Cria uma conversa nova e já inicia o OMP no workspace dela.
+#[tauri::command]
+async fn omp_new_session(
+    bridges: State<'_, Arc<Bridges>>,
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: Option<String>,
+    auto_approve: bool,
+    slot: Option<u8>,
+) -> Result<ChatLaunch, String> {
+    let bridge = bridge_of(&bridges, slot);
+    let chat = match project_id {
+        Some(project_id) => {
+            let root = project_root(&store, &project_id)?;
+            Some(chat_with_project(
+                workspaces.create_chat(&root).await?,
+                &project_id,
+            ))
+        }
+        None => None,
+    };
+    bridge.set_chat(chat.clone());
+    let launch = bridge.start(auto_approve, chat.as_ref()).await?;
+    Ok(ChatLaunch { chat, launch })
 }
 
 #[tauri::command]
@@ -361,14 +540,6 @@ async fn omp_abort(
     slot: Option<u8>,
 ) -> Result<(), String> {
     bridge_of(&bridges, slot).abort().await
-}
-
-#[tauri::command]
-async fn omp_new_session(
-    bridges: State<'_, Arc<Bridges>>,
-    slot: Option<u8>,
-) -> Result<(), String> {
-    bridge_of(&bridges, slot).new_session().await
 }
 
 #[tauri::command]
@@ -468,50 +639,334 @@ async fn omp_is_running(
     Ok(bridge_of(&bridges, slot).is_running().await)
 }
 
-/// Conversas salvas pelo OMP no diretório de trabalho informado (o mesmo
-/// recorte que o `/resume` faz). Sem diretório, devolve todas.
+/// Conversas do projeto: raiz original (legado) e workspaces de cada chat.
+/// Sem projeto, devolve todas — o mesmo recorte do `/resume` do OMP.
 #[tauri::command]
-fn omp_sessions(
-    store: Titles<'_>,
-    cwd: Option<String>,
+async fn omp_sessions(
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    titles: Titles<'_>,
+    library: Library<'_>,
+    project_id: Option<String>,
 ) -> Result<Vec<SessionSummary>, String> {
-    Ok(sessions::list_in(cwd.as_deref())?
+    let scope_project = project_id.clone();
+    let (summaries, index) = match project_id {
+        Some(project_id) => {
+            let root = project_root(&store, &project_id)?;
+            // Sem índice de workspaces (projeto somente leitura, por exemplo)
+            // o histórico da raiz original continua acessível.
+            let roots = workspaces
+                .session_roots(&root)
+                .await
+                .unwrap_or_else(|_| vec![sessions::plain_path(&root)]);
+            let index = workspaces.chat_index(&root).await.unwrap_or_default();
+            (sessions::list_in_many(&roots)?, index)
+        }
+        None => (sessions::list_in(None)?, std::collections::HashMap::new()),
+    };
+    Ok(summaries
         .into_iter()
-        .map(|summary| with_generated_title(&store, summary))
+        .map(|mut summary| {
+            if let Some((chat_id, workspace_id, _project_id)) =
+                index.get(&projects::normalize(&summary.path))
+            {
+                summary.chat_id = Some(chat_id.clone());
+                summary.workspace_id = Some(workspace_id.clone());
+                summary.project_id = scope_project.clone();
+                summary.project_name = scope_project
+                    .as_deref()
+                    .and_then(|id| store.name_of(id));
+            }
+            decorate(&titles, &library, summary)
+        })
         .collect())
 }
 
+/// Conversa completa, com os arquivos que cada mensagem gerou.
+///
+/// Os cartões de anexo não vivem no JSONL do OMP: o registro é do MicaHub, no
+/// workspace da conversa. Sem `chatId` a leitura é só do arquivo.
 #[tauri::command]
-fn omp_session_history(path: String) -> Result<SessionHistory, String> {
-    sessions::load(Path::new(&path))
+async fn omp_session_history(
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    path: String,
+    project_id: Option<String>,
+    chat_id: Option<String>,
+) -> Result<SessionHistory, String> {
+    let mut history = sessions::load(Path::new(&path))?;
+    if let (Some(project_id), Some(chat_id)) = (project_id, chat_id) {
+        if let Ok(root) = project_root(&store, &project_id) {
+            if let Ok(turns) = workspaces
+                .turn_files(&root, &chat_id, &history.path)
+                .await
+            {
+                for message in &mut history.messages {
+                    if let Some(files) = turns.get(&message.id) {
+                        message.files = files.clone();
+                    }
+                }
+            }
+        }
+    }
+    Ok(history)
 }
 
 /// Resumo de uma sessão (título incluído), para atualizar só ela na lista.
 #[tauri::command]
 fn omp_session_summary(
     store: Titles<'_>,
+    library: Library<'_>,
     path: String,
 ) -> Result<Option<SessionSummary>, String> {
     Ok(sessions::summary(Path::new(&path))?
-        .map(|summary| with_generated_title(&store, summary)))
+        .map(|summary| decorate(&store, &library, summary)))
 }
 
-/// Reabre uma conversa do histórico no OMP.
+/// Nome escolhido pelo usuário para a conversa. Passa a vencer o título
+/// gerado automaticamente e não é sobrescrito por ele.
+#[tauri::command]
+fn omp_session_rename(store: Titles<'_>, path: String, title: String) -> Result<String, String> {
+    let title = titles::sanitize(&title);
+    if title.is_empty() {
+        return Err("Dê um nome à conversa.".into());
+    }
+    store.rename(&path, &title)?;
+    Ok(title)
+}
+
+/// Apaga a conversa do disco e os registros que apontavam para ela.
+#[tauri::command]
+async fn omp_session_delete(
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    titles: Titles<'_>,
+    library: Library<'_>,
+    path: String,
+    project_id: Option<String>,
+) -> Result<(), String> {
+    let session = sessions::ensure_allowed(Path::new(&path))?;
+    let plain = sessions::plain_path(&session);
+    sessions::delete(&session)?;
+    titles.remove(&plain).ok();
+    titles.remove(&path).ok();
+    library.forget(&plain).ok();
+    library.forget(&path).ok();
+    if let Some(project_id) = project_id {
+        if let Ok(root) = project_root(&store, &project_id) {
+            workspaces.forget_session(&root, &plain).await.ok();
+        }
+    }
+    Ok(())
+}
+
+/// Categorias personalizadas do histórico, na ordem em que foram criadas.
+#[tauri::command]
+fn chat_categories(store: Library<'_>) -> Vec<ChatCategory> {
+    store.categories()
+}
+
+#[tauri::command]
+fn chat_category_create(store: Library<'_>, name: String) -> Result<Vec<ChatCategory>, String> {
+    store.create(&name)
+}
+
+#[tauri::command]
+fn chat_category_rename(
+    store: Library<'_>,
+    id: String,
+    name: String,
+) -> Result<Vec<ChatCategory>, String> {
+    store.rename(&id, &name)
+}
+
+/// Exclui a categoria; as conversas dela voltam ao agrupamento por data.
+#[tauri::command]
+fn chat_category_delete(store: Library<'_>, id: String) -> Result<Vec<ChatCategory>, String> {
+    store.remove(&id)
+}
+
+/// Move a conversa para uma categoria (`null` remove o agrupamento).
+#[tauri::command]
+fn chat_session_category(
+    store: Library<'_>,
+    path: String,
+    category: Option<String>,
+) -> Result<(), String> {
+    store.assign(&path, category.as_deref())
+}
+
+/// Fixa ou solta a conversa no topo do histórico.
+#[tauri::command]
+fn chat_session_pin(store: Library<'_>, path: String, pinned: bool) -> Result<(), String> {
+    store.set_pinned(&path, pinned)
+}
+
+type Preview<'a> = State<'a, Arc<PreviewWorkspace>>;
+
+/// Sincroniza o preview do workspace da conversa e publica o resultado.
+#[tauri::command]
+async fn preview_open(
+    preview: Preview<'_>,
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: String,
+    chat_id: String,
+) -> Result<PreviewState, String> {
+    let root = project_root(&store, &project_id)?;
+    let chat = workspaces.chat(&root, &chat_id).await?;
+    Ok(preview
+        .open_with_entry(
+            &project_id,
+            &chat.chat_id,
+            &chat.workspace_id,
+            Path::new(&chat.workspace_path),
+            chat.entry.as_deref(),
+        )
+        .await)
+}
+
+/// Arquivo de entrada escolhido no painel (página principal entre várias).
+#[tauri::command]
+async fn preview_set_entry(
+    preview: Preview<'_>,
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: String,
+    chat_id: String,
+    entry: String,
+) -> Result<PreviewState, String> {
+    let root = project_root(&store, &project_id)?;
+    let chat = workspaces.chat(&root, &chat_id).await?;
+    let state = preview
+        .set_entry(
+            &project_id,
+            &chat.chat_id,
+            &chat.workspace_id,
+            Path::new(&chat.workspace_path),
+            &entry,
+        )
+        .await?;
+    workspaces
+        .set_entry(&root, &chat_id, state.entry.as_deref())
+        .await?;
+    Ok(state)
+}
+
+/// Abre o arquivo sincronizado no aplicativo padrão do sistema.
+#[tauri::command]
+async fn preview_reveal(
+    preview: Preview<'_>,
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
+    project_id: String,
+    chat_id: String,
+) -> Result<(), String> {
+    let root = project_root(&store, &project_id)?;
+    let chat = workspaces.chat(&root, &chat_id).await?;
+    preview
+        .open_with_entry(
+            &project_id,
+            &chat.chat_id,
+            &chat.workspace_id,
+            Path::new(&chat.workspace_path),
+            chat.entry.as_deref(),
+        )
+        .await;
+    preview.reveal(Path::new(&chat.workspace_path)).await
+}
+
+/// Reabre uma conversa do histórico no workspace dela.
+///
+/// Sessão antiga (sem `chatId`) é adotada: o workspace é criado e o cabeçalho
+/// da sessão passa a apontar para ele antes do `--resume`.
 #[tauri::command]
 async fn omp_resume(
     bridges: State<'_, Arc<Bridges>>,
+    store: Projects<'_>,
+    workspaces: Workspaces<'_>,
     path: String,
-    cwd: Option<String>,
+    project_id: Option<String>,
+    chat_id: Option<String>,
     auto_approve: bool,
     slot: Option<u8>,
-) -> Result<Launch, String> {
+    restart: Option<bool>,
+    model: Option<String>,
+) -> Result<ChatLaunch, String> {
     let bridge = bridge_of(&bridges, slot);
+    workspaces::recover_session_backup(Path::new(&path));
     let session = sessions::ensure_allowed(Path::new(&path))?;
     let session_path = sessions::plain_path(&session);
-    let cwd = cwd.map(PathBuf::from);
-    bridge
-        .resume(Path::new(&session_path), cwd.as_deref(), auto_approve)
-        .await
+    let project_key = project_id.clone();
+    let chat = match project_id {
+        Some(project_id) => {
+            let root = project_root(&store, &project_id)?;
+            match chat_id {
+                Some(chat_id) => {
+                    let mut chat = workspaces.chat(&root, &chat_id).await?;
+                    let same = chat
+                        .session_file
+                        .as_deref()
+                        .map(projects::normalize)
+                        .as_deref()
+                        == Some(projects::normalize(&session_path).as_str());
+                    if !same {
+                        // O OMP pode criar um arquivo de continuação para a
+                        // mesma conversa. Se o cabeçalho já aponta para o
+                        // workspace dela, é a mesma conversa; só o arquivo mudou.
+                        let header = workspaces::session_cwd(Path::new(&session_path))
+                            .map(|dir| projects::normalize(&dir));
+                        let workspace_key = projects::normalize(&chat.workspace_path);
+                        let continuation =
+                            header.as_deref() == Some(workspace_key.as_str());
+                        if continuation {
+                            chat = workspaces
+                                .set_session(&root, &chat_id, &session_path)
+                                .await?;
+                        } else if chat.session_file.is_some() {
+                            return Err(
+                                "A sessão escolhida não pertence a esta conversa.".into()
+                            );
+                        } else {
+                            chat = workspaces
+                                .bind_session(&root, &chat_id, Path::new(&session_path))
+                                .await?;
+                        }
+                    } else {
+                        // Mesmo arquivo: garante que o cabeçalho aponta para
+                        // o workspace antes do `--resume`.
+                        chat = workspaces
+                            .bind_session(&root, &chat_id, Path::new(&session_path))
+                            .await?;
+                    }
+                    Some(chat)
+                }
+                None => Some(
+                    workspaces
+                        .adopt_session(&root, Path::new(&session_path))
+                        .await?,
+                ),
+            }
+        }
+        None => None,
+    };
+    let chat = match (chat, project_key.as_deref()) {
+        (Some(chat), Some(project_id)) => Some(chat_with_project(chat, project_id)),
+        (chat, _) => chat,
+    };
+    bridge.set_chat(chat.clone());
+    // `restart` só é usado quando o reinício é o objetivo (recarregar a
+    // configuração de modelos). Abrir a conversa já aberta é no-op.
+    let launch = bridge
+        .resume(
+            Path::new(&session_path),
+            chat.as_ref(),
+            auto_approve,
+            restart.unwrap_or(false),
+            model.as_deref(),
+        )
+        .await?;
+    Ok(ChatLaunch { chat, launch })
 }
 
 #[cfg(test)]
@@ -528,14 +983,38 @@ mod tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // O Instant Preview é servido daqui: o iframe carrega o espelho do
+        // projeto por este esquema, sem servidor de desenvolvimento.
+        .register_uri_scheme_protocol(preview::SCHEME, |ctx, request| {
+            preview::serve(ctx.app_handle(), &request)
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let bridge = Bridge::new(app.handle().clone(), CHANNEL_PRIMARY);
+            // Workspace do Instant Preview: espelho de arquivos por projeto,
+            // sem processo nenhum. Os dois bridges avisam quando o agente
+            // altera um arquivo.
+            let preview = PreviewWorkspace::new(app.handle().clone());
+            app.manage(Arc::clone(&preview));
+
+            let workspaces = Arc::new(WorkspaceManager::new());
+            app.manage(Arc::clone(&workspaces));
+
+            let bridge = Bridge::new(
+                app.handle().clone(),
+                CHANNEL_PRIMARY,
+                Arc::clone(&preview),
+                Arc::clone(&workspaces),
+            );
             let starter = Arc::clone(&bridge);
             // Painel ao lado: processo próprio, sobe só quando o usuário abre
             // uma segunda conversa.
-            let secondary = Bridge::new(app.handle().clone(), CHANNEL_SECONDARY);
+            let secondary = Bridge::new(
+                app.handle().clone(),
+                CHANNEL_SECONDARY,
+                preview,
+                workspaces,
+            );
             app.manage(Arc::new(Bridges {
                 primary: Arc::clone(&bridge),
                 secondary,
@@ -549,24 +1028,68 @@ pub fn run() {
             let store = Arc::new(ProjectsStore::load(
                 config_dir.join("projects.json"),
             ));
-            // O OMP sobe junto com a aplicação, já no projeto ativo persistido.
-            // Um projeto inválido não bloqueia o aplicativo: a seleção é mantida
-            // e o problema aparece na interface.
+            // O OMP sobe junto com a aplicação, já no workspace da conversa
+            // ativa persistida. Um projeto inválido não bloqueia o aplicativo:
+            // a seleção é mantida e o problema aparece na interface.
             let startup_cwd = store.active_path().ok().flatten();
+            let startup_project = store.active_id();
+            let startup_workspaces = Arc::clone(&app.state::<Arc<WorkspaceManager>>());
             app.manage(store);
             app.manage(Arc::new(TitlesStore::load(
                 config_dir.join("titles.json"),
             )));
-            app.manage(Arc::new(ProvidersStore::load(
-                config_dir.join("providers.json"),
+            app.manage(Arc::new(LibraryStore::load(
+                config_dir.join("library.json"),
             )));
+            let providers = Arc::new(ProvidersStore::load(
+                config_dir.join("providers.json"),
+            ));
+            app.manage(Arc::clone(&providers));
             app.manage(Arc::new(InferHubClient::new()));
 
+            // Catálogo e stack são do MicaHub; o `models.yml` do OMP é só o
+            // espelho do stack, escrito antes de o processo subir para que a
+            // sessão já aceite os modelos escolhidos.
+            let models_file = config_dir.join("models.json");
+            let first_run = !models_file.exists();
+            let models_store = Arc::new(ModelsStore::load(models_file));
+            if let Ok(environment) =
+                omp::config::resolve(&omp::config::configured_path())
+            {
+                if first_run {
+                    let _ = models_store.seed_from_omp(&environment.executable);
+                }
+                let key = providers.key_of("inferhub");
+                let _ = models_store.apply_to_omp(&environment.executable, key.as_deref());
+            }
+            app.manage(models_store);
+
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = starter
-                    .start(true, startup_cwd.as_deref().map(Path::new))
-                    .await
-                {
+                let mut chat = None;
+                if let (Some(_project), Some(root)) = (&startup_project, &startup_cwd) {
+                    if let Ok(Some(active)) =
+                        startup_workspaces.active_chat(Path::new(root)).await
+                    {
+                        chat = Some(active);
+                    }
+                }
+                starter.set_chat(chat.clone());
+                // Com projeto ativo, o OMP só sobe no workspace de uma conversa
+                // existente: sem conversa, a primeira mensagem cria uma. Sem
+                // projeto, mantém o diretório padrão do ambiente.
+                let result = match (&chat, &startup_cwd) {
+                    (Some(chat), _) => match chat.session_file.as_deref() {
+                        Some(session) if Path::new(session).is_file() => {
+                            starter
+                                .resume(Path::new(session), Some(chat), true, false, None)
+                                .await
+                        }
+                        _ => starter.start(true, Some(chat)).await,
+                    },
+                    (None, Some(_)) => return,
+                    (None, None) => starter.start(true, None).await,
+                };
+                if let Err(error) = result {
                     starter.fail(error);
                 }
             });
@@ -588,6 +1111,8 @@ pub fn run() {
             project_activate,
             project_remove,
             project_deactivate,
+            chat_active,
+            chat_set_preview_dismissed,
             omp_start,
             omp_send,
             read_image,
@@ -605,13 +1130,28 @@ pub fn run() {
             omp_sessions,
             omp_session_history,
             omp_session_summary,
+            omp_session_rename,
+            omp_session_delete,
             omp_generate_title,
+            chat_categories,
+            chat_category_create,
+            chat_category_rename,
+            chat_category_delete,
+            chat_session_category,
+            chat_session_pin,
             provider_status,
             provider_connect,
             provider_disconnect,
             inferhub_usage,
             inferhub_model_today,
-            omp_resume
+            models_state,
+            models_sync,
+            models_set_stack,
+            models_set_favorites,
+            omp_resume,
+            preview_open,
+            preview_set_entry,
+            preview_reveal
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

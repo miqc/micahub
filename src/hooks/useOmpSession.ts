@@ -8,7 +8,10 @@ import {
   upsertActivity,
   upsertTurnStatus,
 } from "../lib/activity";
-import { classifyTool } from "../lib/activity-blocks";
+import { classifyTool, toolStatus } from "../lib/activity-blocks";
+import { pollHistory } from "../lib/history";
+import { resumeModelFallback } from "../lib/models";
+import { normalizePath, samePath } from "../lib/paths";
 import {
   NO_PLAN_TRACKING,
   planIsStale,
@@ -29,8 +32,11 @@ import {
 } from "../lib/conversation";
 import type {
   ActivityEntry,
+  ChatLaunch,
   ChatMessage,
+  ChatView,
   Environment,
+  TurnFile,
   FileChange,
   ImageAttachment,
   Launch,
@@ -83,10 +89,17 @@ function errorText(error: unknown): string {
  * processo, estado e canal de eventos próprios — é o que permite digitar nas
  * duas conversas ao mesmo tempo.
  */
-export function useOmpSession(slot: 0 | 1 = 0) {
+export function useOmpSession(
+  projectId: string | null,
+  slot: 0 | 1 = 0,
+  restoreActive = true,
+) {
   const [phase, setPhase] = useState<RunStatus>("stopped");
   const [connected, setConnected] = useState(false);
   const [session, setSession] = useState<SessionInfo | null>(null);
+  // Conversa com workspace exclusivo. A identidade vem do backend e sobrevive
+  // a reinícios; o arquivo de sessão do OMP é um detalhe dela.
+  const [chat, setChat] = useState<ChatView | null>(null);
   /** Plano que sobrou de um turno interrompido (deixa de valer até ser trocado). */
   const [planTracking, setPlanTracking] =
     useState<PlanTracking>(NO_PLAN_TRACKING);
@@ -125,6 +138,11 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   const sessionFileRef = useRef<string | null>(null);
   // Espelho do estado da sessão para os handlers de evento (sem re-registro).
   const sessionRef = useRef<SessionInfo | null>(null);
+  // Espelho da conversa e do projeto para callbacks sem re-registro.
+  const chatRef = useRef<ChatView | null>(null);
+  const projectRef = useRef<string | null>(projectId);
+  /** Conversa em abertura agora: barra o mesmo pedido antes do próximo render. */
+  const openingRef = useRef<string | null>(null);
   // Espelho do rastreio do plano para os handlers de evento.
   const planTrackingRef = useRef<PlanTracking>(NO_PLAN_TRACKING);
   // Primeira mensagem do usuário nesta conversa: semente do título.
@@ -132,6 +150,9 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   // Trava de envio: um segundo Enter (ou um atalho) não abre outro turno.
   const busy = useRef(false);
   const seq = useRef(0);
+  // Stack alterado durante um turno: reinicia o OMP quando ele voltar a ocioso.
+  const pendingReload = useRef(false);
+  const reloadRef = useRef<(() => Promise<void>) | null>(null);
 
   // Deltas recebidos são acumulados e aplicados uma vez por frame: o OMP pode
   // mandar vários pedaços no mesmo tick, e um `setState` por pedaço fazia a
@@ -163,6 +184,9 @@ export function useOmpSession(slot: 0 | 1 = 0) {
 
   // Timers da atualização do título: o OMP o gera depois do primeiro turno.
   const titleTimers = useRef<number[]>([]);
+  // Timers do histórico: a conversa precisa aparecer na lista assim que a
+  // mensagem é enviada, antes de o turno terminar.
+  const historyTimers = useRef<number[]>([]);
 
   /**
    * Busca o título da sessão ativa e atualiza só a entrada dela na lista.
@@ -227,6 +251,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   useEffect(
     () => () => {
       for (const timer of titleTimers.current) window.clearTimeout(timer);
+      for (const timer of historyTimers.current) window.clearTimeout(timer);
     },
     [],
   );
@@ -248,6 +273,14 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     messagesRef.current = messages;
   }, [messages]);
 
+  useEffect(() => {
+    chatRef.current = chat;
+  }, [chat]);
+
+  useEffect(() => {
+    projectRef.current = projectId;
+  }, [projectId]);
+
   const modelName = useMemo(() => {
     const current =
       models.find(
@@ -257,30 +290,60 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     return current?.name ?? session?.model ?? null;
   }, [models, session?.model, session?.provider]);
 
-  // Diretório cujo histórico está em foco: cada projeto vê só o seu.
+  // Projeto cujo histórico está em foco: cada projeto vê só o seu.
   const sessionsScope = useRef<string | null>(null);
   const scopeReady = useRef(false);
 
   const refreshSessions = useCallback(async () => {
-    if (!inTauri) return;
+    if (!inTauri) return null;
     try {
-      setSessions(
-        await invoke<SessionSummary[]>("omp_sessions", {
-          cwd: sessionsScope.current,
-        }),
-      );
+      const list = await invoke<SessionSummary[]>("omp_sessions", {
+        projectId: sessionsScope.current,
+      });
+      setSessions(list);
+      return list;
     } catch {
       // Histórico é complementar: uma falha de leitura não interrompe a conversa.
+      return null;
     }
   }, []);
 
   /**
-   * Define o diretório de trabalho em foco e recarrega o histórico dele. O
-   * backend já devolve apenas as conversas daquele diretório.
+   * Garante que a conversa apareça no histórico assim que o usuário envia.
+   *
+   * O OMP cria o arquivo da sessão só quando aceita o primeiro turno (~1 s) e
+   * é a mensagem do usuário gravada nele que dá nome e posição à conversa na
+   * lista. Uma leitura única chegaria antes disso; por isso o histórico é
+   * relido em tentativas curtas até a sessão aparecer — sem esperar o turno
+   * terminar. Depois da primeira tentativa bem-sucedida, nada mais é agendado.
+   */
+  const ensureSessionListed = useCallback(
+    (path: string | null) => {
+      for (const timer of historyTimers.current) window.clearTimeout(timer);
+      historyTimers.current = [];
+      const key = path ? normalizePath(path) : null;
+      pollHistory(
+        refreshSessions,
+        // Sem caminho ainda (sessão nova, arquivo ainda não criado) não há
+        // como confirmar a entrada: as tentativas continuam até o fim e o
+        // `sessionInfo` com o arquivo dispara uma nova rodada.
+        (list) =>
+          key !== null && list.some((item) => normalizePath(item.path) === key),
+        (run, delay) => {
+          historyTimers.current.push(window.setTimeout(run, delay));
+        },
+      );
+    },
+    [refreshSessions],
+  );
+
+  /**
+   * Define o projeto em foco e recarrega o histórico dele. O backend lista a
+   * raiz original e o workspace de cada conversa do projeto.
    */
   const setSessionsScope = useCallback(
-    (cwd: string | null) => {
-      const normalized = cwd && cwd.trim().length > 0 ? cwd : null;
+    (project: string | null) => {
+      const normalized = project && project.trim().length > 0 ? project : null;
       const first = !scopeReady.current;
       if (!first && sessionsScope.current === normalized) return;
       sessionsScope.current = normalized;
@@ -303,7 +366,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   }, [cancelDeltaFrame]);
 
   /** Fecha o turno: grava duração, arquivos e atividades na resposta. */
-  const finishTurn = useCallback((aborted: boolean) => {
+  const finishTurn = useCallback((aborted: boolean, files?: TurnFile[]) => {
     const started = turnStartedAt.current;
     const changes = turnChanges.current;
     turnStartedAt.current = null;
@@ -320,6 +383,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
         changes,
         aborted,
         activity,
+        files,
         startedAt: started,
       }),
     );
@@ -345,6 +409,12 @@ export function useOmpSession(slot: 0 | 1 = 0) {
         case "status":
           setPhase(event.status);
           if (event.status === "stopped") setConnected(false);
+          // O stack mudou enquanto o agente trabalhava: agora é seguro reler o
+          // models.yml (o reinício usa --resume e preserva a conversa).
+          if (event.status !== "streaming" && pendingReload.current) {
+            pendingReload.current = false;
+            window.setTimeout(() => void reloadRef.current?.(), 0);
+          }
           break;
         case "ready":
           setConnected(true);
@@ -359,9 +429,27 @@ export function useOmpSession(slot: 0 | 1 = 0) {
             planTrackingRef.current = tracking;
             setPlanTracking(tracking);
           }
+          // Arquivo anterior: comparado antes de gravar o novo, para saber se
+          // o OMP acabou de criar (ou trocar para uma continuação) a sessão.
+          const previousFile = sessionFileRef.current;
           sessionRef.current = event.session;
           setSession(event.session);
           sessionFileRef.current = event.session.sessionFile;
+          // O OMP pode criar uma continuação; a conversa é a mesma.
+          if (event.session.sessionFile) {
+            const file = event.session.sessionFile;
+            setChat((current) =>
+              current ? { ...current, sessionFile: file } : current,
+            );
+            // Sessão nova ganhou arquivo: o histórico pode listá-la agora,
+            // antes do fim do turno.
+            if (
+              !previousFile ||
+              normalizePath(previousFile) !== normalizePath(file)
+            ) {
+              ensureSessionListed(file);
+            }
+          }
           break;
         }
         case "models":
@@ -413,7 +501,13 @@ export function useOmpSession(slot: 0 | 1 = 0) {
               target: block.target,
               afterMessageId: anchor?.id ?? null,
               detail: event.detail,
+              // Argumentos crus: o bloco da conversa mostra o comando/código
+              // exatamente como o agente pediu.
+              args: event.args,
               status: "running",
+              // O que o agente está fazendo, para o status acima do campo de
+              // digitação e para a linha de atividades.
+              statusText: toolStatus(event.name, event.args, block),
               startedAt: now,
             }),
           );
@@ -421,16 +515,18 @@ export function useOmpSession(slot: 0 | 1 = 0) {
         }
         case "toolUpdate":
           setActivity((prev) =>
-            appendActivityOutput(prev, event.id, event.preview),
+            appendActivityOutput(prev, event.id, event.output),
           );
           break;
         case "toolEnd":
           setActivity((prev) =>
             patchActivity(prev, event.id, {
               status: event.isError ? "error" : "done",
-              // A saída final completa a que chegou em pedaços; quando não há
-              // parcial, ela é o próprio resultado.
-              output: event.preview || undefined,
+              // A saída final substitui a parcial: é o resultado completo, não
+              // o último pedaço que chegou.
+              output: event.output || undefined,
+              diff: event.diff ?? undefined,
+              durationMs: event.durationMs ?? undefined,
               endedAt: Date.now(),
             }),
           );
@@ -487,7 +583,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
               Date.now(),
             ),
           );
-          finishTurn(event.status === "aborted");
+          finishTurn(event.status === "aborted", event.files);
           // Custo do dia é recalculado a cada turno encerrado (inclusive
           // interrompido, porque o que rodou já foi cobrado).
           setTurnCount((count) => count + 1);
@@ -503,7 +599,12 @@ export function useOmpSession(slot: 0 | 1 = 0) {
           break;
         }
         case "exited":
+          pendingReload.current = false;
           setConnected(false);
+          // Sem processo não há sessão ativa: manter o `sessionFile` anterior
+          // faria o histórico destacar uma conversa que não está aberta.
+          setSession(null);
+          sessionRef.current = null;
           // Sem `prompt_result` o turno não fecha sozinho: encerra a bolha ao
           // vivo para a interface não ficar "escrevendo" para sempre.
           cancelDeltaFrame();
@@ -532,6 +633,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     },
     [
       cancelDeltaFrame,
+      ensureSessionListed,
       finishTurn,
       flushDeltas,
       pushLog,
@@ -581,26 +683,77 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     };
   }, [handleEvent, refreshRoles, refreshSessions]);
 
-  const start = useCallback(async () => {
-    if (!inTauri) return false;
-    setError(null);
-    setPhase("starting");
-    try {
-      const result = await invoke<Launch>("omp_start", { autoApprove, slot });
-      setLaunch(result);
-      setConnected(true);
-      if (result.note) {
-        pushLog({ name: "micahub", detail: result.note, status: "info" });
-      }
-      return true;
-    } catch (reason) {
-      const message = errorText(reason);
-      setError(message);
-      setPhase("error");
-      pushLog({ name: "micahub", detail: message, status: "error" });
-      return false;
+  // Conversa ativa persistida do projeto. O backend sobe o OMP nela; a
+  // interface precisa da identidade para pedir o preview certo.
+  useEffect(() => {
+    if (!inTauri || !restoreActive) return;
+    if (!projectId) {
+      setChat(null);
+      return;
     }
-  }, [autoApprove, pushLog]);
+    let alive = true;
+    void invoke<ChatView | null>("chat_active", { projectId })
+      .then((active) => {
+        if (alive && active) setChat(active);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [projectId, restoreActive]);
+
+  const start = useCallback(
+    async (overrideProject?: string | null) => {
+      if (!inTauri) return false;
+      setError(null);
+      setPhase("starting");
+      const pid = overrideProject ?? projectRef.current;
+      try {
+        let current = chatRef.current;
+        // Sem conversa em memória, recupera a ativa persistida do projeto:
+        // enviar uma mensagem não pode criar outra conversa por cima.
+        if (pid && (!current || current.projectId !== pid)) {
+          current = await invoke<ChatView | null>("chat_active", {
+            projectId: pid,
+          }).catch(() => null);
+          if (current) setChat(current);
+        }
+        // Conversa existente: retoma a sessão dela (ou abre o workspace).
+        // Sem conversa: cria uma nova, com workspace próprio.
+        const result =
+          pid && current && current.projectId === pid
+            ? await invoke<ChatLaunch>("omp_start", {
+                projectId: pid,
+                chatId: current.chatId,
+                autoApprove,
+                slot,
+              })
+            : await invoke<ChatLaunch>("omp_new_session", {
+                projectId: pid,
+                autoApprove,
+                slot,
+              });
+        setChat(result.chat);
+        setLaunch(result.launch);
+        setConnected(true);
+        if (result.launch.note) {
+          pushLog({
+            name: "micahub",
+            detail: result.launch.note,
+            status: "info",
+          });
+        }
+        return true;
+      } catch (reason) {
+        const message = errorText(reason);
+        setError(message);
+        setPhase("error");
+        pushLog({ name: "micahub", detail: message, status: "error" });
+        return false;
+      }
+    },
+    [autoApprove, pushLog, slot],
+  );
 
   const send = useCallback(
     async (text: string, images: ImageAttachment[] = []) => {
@@ -646,6 +799,10 @@ export function useOmpSession(slot: 0 | 1 = 0) {
             mimeType: image.mimeType,
           })),
         });
+        // A conversa entra no histórico agora, não só quando o agente
+        // terminar: a lista mostra a mensagem recém-enviada e o nome derivado
+        // dela. O fim do turno atualiza de novo (título, atividade, posição).
+        ensureSessionListed(sessionFileRef.current);
       } catch (reason) {
         const message = errorText(reason);
         setError(message);
@@ -657,7 +814,15 @@ export function useOmpSession(slot: 0 | 1 = 0) {
         setSending(false);
       }
     },
-    [connected, finishTurn, modelName, pushLog, start],
+    [
+      connected,
+      finishTurn,
+      modelName,
+      pushLog,
+      ensureSessionListed,
+      refreshSessions,
+      start,
+    ],
   );
 
   const selectModel = useCallback(
@@ -770,6 +935,62 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     [catalog, pushLog, roles],
   );
 
+  /**
+   * Reinicia o processo para o OMP reler `models.yml` (stack de modelos).
+   *
+   * O OMP carrega o arquivo no start e não o recarrega em runtime; por isso a
+   * mudança do stack só vale para a sessão viva após este reinício. A conversa
+   * é reaberta com `--resume`, então o histórico/contexto não se perde.
+   */
+  const reloadModels = useCallback(async () => {
+    if (!inTauri || !connected) return;
+    if (phase === "streaming" || sending) {
+      pendingReload.current = true;
+      return;
+    }
+    try {
+      const current = chatRef.current;
+      const result = session?.sessionFile
+        ? await invoke<ChatLaunch>("omp_resume", {
+            slot,
+            path: session.sessionFile,
+            projectId: current?.projectId ?? null,
+            chatId: current?.chatId ?? null,
+            autoApprove,
+            // Aqui o reinício é o objetivo: o OMP só relê `models.yml` ao
+            // subir. Sem a flag, a abertura da conversa já ativa seria no-op.
+            restart: true,
+          })
+        : await invoke<ChatLaunch>("omp_start", {
+            slot,
+            projectId: current?.projectId ?? null,
+            chatId: current?.chatId ?? null,
+            autoApprove,
+          });
+      setChat(result.chat);
+      setLaunch(result.launch);
+      setConnected(true);
+      await invoke("omp_refresh_state", { slot }).catch(() => undefined);
+      await invoke("omp_models", { slot }).catch(() => undefined);
+    } catch (reason) {
+      const message = errorText(reason);
+      setError(message);
+      pushLog({ name: "micahub", detail: message, status: "error" });
+    }
+  }, [
+    autoApprove,
+    connected,
+    phase,
+    pushLog,
+    sending,
+    session?.sessionFile,
+    slot,
+  ]);
+
+  useEffect(() => {
+    reloadRef.current = reloadModels;
+  }, [reloadModels]);
+
   const abort = useCallback(async () => {
     if (!inTauri) return;
     try {
@@ -780,9 +1001,18 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   }, []);
 
   const newSession = useCallback(async () => {
-    if (!inTauri) return;
+    if (!inTauri || phase === "starting") return;
     try {
-      await invoke("omp_new_session", { slot });
+      // Uma conversa nova é um workspace novo: o processo reinicia nela em vez
+      // de continuar no diretório da conversa anterior.
+      const result = await invoke<ChatLaunch>("omp_new_session", {
+        projectId: projectRef.current,
+        autoApprove,
+        slot,
+      });
+      setChat(result.chat);
+      setLaunch(result.launch);
+      setConnected(true);
       resetTurn();
       setMessages([]);
       setActivity([]);
@@ -791,12 +1021,12 @@ export function useOmpSession(slot: 0 | 1 = 0) {
       planTrackingRef.current = NO_PLAN_TRACKING;
       setPlanTracking(NO_PLAN_TRACKING);
       firstMessageRef.current = null;
-      await invoke("omp_refresh_state", { slot });
+      await invoke("omp_refresh_state", { slot }).catch(() => undefined);
       await refreshSessions();
     } catch (reason) {
       setError(errorText(reason));
     }
-  }, [refreshSessions, resetTurn]);
+  }, [autoApprove, phase, refreshSessions, resetTurn, slot]);
 
   /**
    * Reabre uma conversa do histórico do OMP. A conversa é lida do arquivo da
@@ -806,12 +1036,55 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   const openSession = useCallback(
     async (summary: SessionSummary) => {
       if (!inTauri || resuming) return;
+      // Reabrir a conversa que já está neste painel reiniciaria o OMP sobre o
+      // mesmo arquivo: o OMP trata a escrita concorrente como conflito e cria
+      // uma sessão de continuação, duplicando a conversa no histórico. Abrir
+      // a conversa atual é um no-op — mas só com o processo vivo: parado, o
+      // clique é o que a reabre.
+      if (
+        connected &&
+        samePath(sessionRef.current?.sessionFile ?? null, summary.path)
+      ) {
+        return;
+      }
+      // Mesma proteção para cliques no mesmo tique: `resuming` é estado e
+      // ainda vale o valor anterior até o próximo render.
+      if (samePath(openingRef.current, summary.path)) return;
+      openingRef.current = summary.path;
       setError(null);
       setResuming(summary.path);
       try {
         const history = await invoke<SessionHistory>("omp_session_history", {
           path: summary.path,
+          projectId: summary.projectId ?? projectRef.current,
+          chatId: summary.chatId ?? null,
         });
+
+        // O OMP aborta ao restaurar uma conversa cujo modelo saiu do catálogo
+        // (`SessionModelRestoreError`) — e o processo morre antes do `ready`,
+        // deixando o app sem sessão e sem como criar outra. Quando o modelo
+        // gravado não está disponível, a abertura usa o modelo atual.
+        const fallback = resumeModelFallback(history.model, models, {
+          provider: sessionRef.current?.provider ?? null,
+          id: sessionRef.current?.model ?? null,
+        });
+
+        const result = await invoke<ChatLaunch>("omp_resume", {
+          slot,
+          path: history.path,
+          projectId: summary.projectId ?? projectRef.current,
+          chatId: summary.chatId ?? null,
+          autoApprove,
+          model: fallback?.ref ?? null,
+        });
+
+        if (fallback) {
+          pushLog({
+            name: "micahub",
+            detail: `O modelo ${history.model} não está mais disponível; a conversa foi aberta com ${fallback.label}.`,
+            status: "info",
+          });
+        }
 
         resetTurn();
         // Conversa reaberta: o título já existe (ou será gerado a partir da
@@ -819,20 +1092,16 @@ export function useOmpSession(slot: 0 | 1 = 0) {
         firstMessageRef.current =
           history.messages.find((message) => message.role === "user")?.text ??
           null;
+        // Só depois do processo subir: se a abertura falhar, a conversa
+        // anterior continua na tela em vez de virar um histórico órfão.
         setMessages(
           historyMessages(history.messages, (provider, model) =>
             modelLabelFor(models, provider, model),
           ),
         );
         setActivity([]);
-
-        const launch = await invoke<Launch>("omp_resume", {
-          slot,
-          path: history.path,
-          cwd: history.cwd,
-          autoApprove,
-        });
-        setLaunch(launch);
+        setChat(result.chat);
+        setLaunch(result.launch);
         setConnected(true);
         await invoke("omp_refresh_state", { slot }).catch(() => undefined);
         await invoke("omp_models", { slot }).catch(() => undefined);
@@ -842,10 +1111,19 @@ export function useOmpSession(slot: 0 | 1 = 0) {
         setError(message);
         pushLog({ name: "micahub", detail: message, status: "error" });
       } finally {
+        openingRef.current = null;
         setResuming(null);
       }
     },
-    [autoApprove, models, pushLog, refreshSessions, resuming, resetTurn],
+    [
+      autoApprove,
+      connected,
+      models,
+      pushLog,
+      refreshSessions,
+      resuming,
+      resetTurn,
+    ],
   );
 
   const stop = useCallback(async () => {
@@ -860,19 +1138,43 @@ export function useOmpSession(slot: 0 | 1 = 0) {
   }, []);
 
   /** Reinicia o processo em um contexto novo (troca de projeto). */
-  const reconnect = useCallback(async () => {
-    await stop();
-    resetTurn();
-    setMessages([]);
-    setActivity([]);
-    // A sessão anterior continua no disco, mas deixa de ser a ativa: o novo
-    // processo abre outra, no diretório do projeto escolhido.
-    setSession(null);
-    sessionRef.current = null;
-    planTrackingRef.current = NO_PLAN_TRACKING;
-    setPlanTracking(NO_PLAN_TRACKING);
-    await start();
-  }, [resetTurn, start, stop]);
+  const reconnect = useCallback(
+    async (nextProject?: string | null) => {
+      await stop();
+      resetTurn();
+      setMessages([]);
+      setActivity([]);
+      // A conversa anterior continua no disco, mas deixa de ser a ativa: o
+      // novo processo abre um workspace novo no projeto escolhido.
+      chatRef.current = null;
+      setChat(null);
+      setSession(null);
+      sessionRef.current = null;
+      planTrackingRef.current = NO_PLAN_TRACKING;
+      setPlanTracking(NO_PLAN_TRACKING);
+      await start(nextProject);
+    },
+    [resetTurn, start, stop],
+  );
+
+  /** Persiste a preferência de preview no workspace da conversa. */
+  const setPreviewDismissed = useCallback(
+    async (dismissed: boolean) => {
+      const current = chatRef.current;
+      if (!inTauri || !current) return;
+      try {
+        const next = await invoke<ChatView>("chat_set_preview_dismissed", {
+          projectId: current.projectId,
+          chatId: current.chatId,
+          dismissed,
+        });
+        setChat(next);
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+    },
+    [],
+  );
 
   const dismissError = useCallback(() => setError(null), []);
 
@@ -880,6 +1182,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     phase,
     connected,
     session,
+    chat,
     models,
     catalog,
     roles,
@@ -902,6 +1205,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     send,
     selectModel,
     selectRole,
+    reloadModels,
     setThinkingLevel,
     setModelRole,
     refreshRoles,
@@ -912,6 +1216,7 @@ export function useOmpSession(slot: 0 | 1 = 0) {
     setSessionsScope,
     stop,
     reconnect,
+    setPreviewDismissed,
     dismissError,
   };
 }

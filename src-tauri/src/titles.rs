@@ -27,6 +27,9 @@ pub struct GeneratedTitle {
     /// Mensagem que originou o título, para saber quando ele ficou obsoleto.
     pub seed: String,
     pub generated_at: u64,
+    /// Nome escolhido pelo usuário: não é substituído nem podado.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -81,20 +84,51 @@ impl TitlesStore {
         title: &str,
         seed: &str,
     ) -> Result<(), String> {
+        self.put(session_path, title, seed, false)
+    }
+
+    /// Nome escolhido pelo usuário. Substitui o gerado e passa a ser o único
+    /// que a lista mostra: geração automática não sobrescreve mais.
+    pub fn rename(&self, session_path: &str, title: &str) -> Result<(), String> {
+        self.put(session_path, title, "", true)
+    }
+
+    /// Esquece a conversa (arquivo excluído).
+    pub fn remove(&self, session_path: &str) -> Result<(), String> {
+        let mut store = self
+            .inner
+            .lock()
+            .map_err(|_| "Estado de títulos indisponível.".to_string())?;
+        if store.titles.remove(&key(session_path)).is_some() {
+            self.persist(&store)?;
+        }
+        Ok(())
+    }
+
+    fn put(
+        &self,
+        session_path: &str,
+        title: &str,
+        seed: &str,
+        manual: bool,
+    ) -> Result<(), String> {
         let mut store = self
             .inner
             .lock()
             .map_err(|_| "Estado de títulos indisponível.".to_string())?;
 
-        // Poda: mantém os mais recentes quando passa do teto.
+        // Poda: mantém os mais recentes quando passa do teto. Títulos
+        // escolhidos pelo usuário nunca são descartados.
         if store.titles.len() >= MAX_TITLES {
             let mut entries: Vec<(String, u64)> = store
                 .titles
                 .iter()
+                .filter(|(_, entry)| !entry.manual)
                 .map(|(path, entry)| (path.clone(), entry.generated_at))
                 .collect();
             entries.sort_by_key(|(_, at)| *at);
-            for (path, _) in entries.into_iter().take(store.titles.len() - MAX_TITLES + 1) {
+            let excess = store.titles.len() - MAX_TITLES + 1;
+            for (path, _) in entries.into_iter().take(excess) {
                 store.titles.remove(&path);
             }
         }
@@ -105,6 +139,7 @@ impl TitlesStore {
                 title: title.to_string(),
                 seed: seed.to_string(),
                 generated_at: now_ms(),
+                manual,
             },
         );
         self.persist(&store)

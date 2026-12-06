@@ -10,10 +10,12 @@ export function basename(path: string) {
  */
 export function samePath(a: string | null, b: string | null) {
   if (!a || !b) return false;
-  const normalize = (value: string) => {
-    let path = value.trim().replace(/\\/g, "/").replace(/^\/\/\?\//, "");
-    while (path.length > 3 && path.endsWith("/")) path = path.slice(0, -1);
-    return /^[a-zA-Z]:/.test(path) ? path.toLowerCase() : path;
-  };
-  return normalize(a) === normalize(b);
+  return normalizePath(a) === normalizePath(b);
+}
+
+/** Normaliza um caminho como o backend: `/`, sem verbatim, sem barra final. */
+export function normalizePath(value: string) {
+  let path = value.trim().replace(/\\/g, "/").replace(/^\/\/\?\//, "");
+  while (path.length > 3 && path.endsWith("/")) path = path.slice(0, -1);
+  return /^[a-zA-Z]:/.test(path) ? path.toLowerCase() : path;
 }

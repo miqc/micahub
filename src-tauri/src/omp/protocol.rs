@@ -319,13 +319,19 @@ pub enum OmpEvent {
     },
     ToolUpdate {
         id: String,
-        preview: String,
+        /// Saída parcial acumulada (o OMP reenvia o texto inteiro).
+        output: String,
     },
     ToolEnd {
         id: String,
         name: String,
         is_error: bool,
-        preview: String,
+        /// Saída final completa (até o teto de `MAX_TOOL_OUTPUT`).
+        output: String,
+        /// Duração medida pelo OMP (`details.wallTimeMs`), quando informada.
+        duration_ms: Option<f64>,
+        /// Diff textual devolvido por `edit`/`write`, quando houver.
+        diff: Option<String>,
     },
     FileChange {
         /// Chamada de ferramenta que produziu a mudança (`toolCallId`).
@@ -340,6 +346,9 @@ pub enum OmpEvent {
     PromptResult {
         status: String,
         session_settled: bool,
+        /// Arquivos que o turno criou ou alterou no workspace. O Bridge
+        /// preenche comparando os snapshots antes e depois do turno.
+        files: Vec<crate::workspaces::TurnFile>,
     },
     Exited {
         code: Option<i32>,
@@ -348,6 +357,13 @@ pub enum OmpEvent {
         message: String,
     },
 }
+
+/// Teto da saída de uma ferramenta enviada à interface.
+///
+/// É bem acima do que o OMP costuma produzir num comando (o próprio OMP corta
+/// a saída de shell): o limite existe para uma ferramenta fora do padrão não
+/// arrastar dezenas de megabytes para o WebView, não para esconder resultado.
+const MAX_TOOL_OUTPUT: usize = 256 * 1024;
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
@@ -528,25 +544,40 @@ pub fn translate(frame: &Value) -> Vec<OmpEvent> {
             if !partial.trim().is_empty() {
                 events.push(OmpEvent::ToolUpdate {
                     id: string_field(frame, "toolCallId").unwrap_or_default(),
-                    preview: truncate(&partial, 2000),
+                    output: truncate(&partial, MAX_TOOL_OUTPUT),
                 });
             }
         }
         "tool_execution_end" => {
             let result = frame.get("result").cloned().unwrap_or(Value::Null);
+            let is_error = frame
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    result
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                });
+            // O OMP mede o tempo do comando (`details.wallTimeMs`) e devolve o
+            // diff de uma edição (`details.diff`); nada disso é recalculado
+            // aqui — só repassado quando existe.
+            let details = result.get("details");
+            let duration_ms = details
+                .and_then(|details| details.get("wallTimeMs"))
+                .and_then(Value::as_f64);
+            let diff = details
+                .and_then(|details| details.get("diff"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let output = content_text(&result);
             events.push(OmpEvent::ToolEnd {
                 id: string_field(frame, "toolCallId").unwrap_or_default(),
                 name: string_field(frame, "toolName").unwrap_or_else(|| "tool".into()),
-                is_error: frame
-                    .get("isError")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| {
-                        result
-                            .get("isError")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                    }),
-                preview: truncate(&content_text(&result), 4000),
+                is_error,
+                output: truncate(&output, MAX_TOOL_OUTPUT),
+                duration_ms,
+                diff,
             });
         }
         "agent_start" => events.push(OmpEvent::Status {
@@ -566,6 +597,7 @@ pub fn translate(frame: &Value) -> Vec<OmpEvent> {
                     .get("sessionSettled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                files: Vec::new(),
             });
             events.push(OmpEvent::Status {
                 status: RunStatus::Idle,
@@ -645,6 +677,63 @@ mod tests {
     }
 
     #[test]
+    fn fim_de_ferramenta_leva_saida_duracao_e_diff() {
+        let events = translate(&json!({
+            "type": "tool_execution_end",
+            "toolCallId": "c1",
+            "toolName": "bash",
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": "total 16\nbase.txt" }],
+                "details": { "wallTimeMs": 146.9 }
+            }
+        }));
+        match only(&events, |event| matches!(event, OmpEvent::ToolEnd { .. })) {
+            OmpEvent::ToolEnd { output, duration_ms, is_error, diff, .. } => {
+                assert_eq!(output, "total 16\nbase.txt");
+                assert!((duration_ms.unwrap() - 146.9).abs() < 0.01);
+                assert!(!is_error);
+                assert!(diff.is_none());
+            }
+            _ => unreachable!(),
+        }
+
+        // Edição: o diff vem pronto do OMP, sem reconstrução.
+        let events = translate(&json!({
+            "type": "tool_execution_end",
+            "toolCallId": "c2",
+            "toolName": "edit",
+            "result": {
+                "content": [{ "type": "text", "text": "ok" }],
+                "details": { "diff": "+novo\n-antigo" }
+            }
+        }));
+        match only(&events, |event| matches!(event, OmpEvent::ToolEnd { .. })) {
+            OmpEvent::ToolEnd { diff, duration_ms, .. } => {
+                assert_eq!(diff.as_deref(), Some("+novo\n-antigo"));
+                assert!(duration_ms.is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn saida_parcial_chega_sem_corte_curto() {
+        // O OMP reenvia o texto inteiro em `partialResult`; o evento carrega a
+        // saída acumulada, não um pedaço.
+        let long = "x".repeat(5_000);
+        let events = translate(&json!({
+            "type": "tool_execution_update",
+            "toolCallId": "c1",
+            "partialResult": { "content": [{ "type": "text", "text": long }] }
+        }));
+        match only(&events, |event| matches!(event, OmpEvent::ToolUpdate { .. })) {
+            OmpEvent::ToolUpdate { output, .. } => assert_eq!(output.len(), 5_000),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
     fn fim_de_ferramenta_marca_erro() {
         let events = translate(&json!({
             "type": "tool_execution_end",
@@ -683,9 +772,14 @@ mod tests {
             "sessionSettled": true
         }));
         match only(&events, |event| matches!(event, OmpEvent::PromptResult { .. })) {
-            OmpEvent::PromptResult { status, session_settled } => {
+            OmpEvent::PromptResult {
+                status,
+                session_settled,
+                files,
+            } => {
                 assert_eq!(status, "aborted");
                 assert!(*session_settled);
+                assert!(files.is_empty());
             }
             _ => unreachable!(),
         }

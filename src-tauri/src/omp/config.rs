@@ -149,6 +149,16 @@ fn config_command(executable: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Diretório de configuração do OMP (`omp config path`), onde vive o `models.yml`.
+pub fn agent_dir(executable: &str) -> Result<PathBuf, String> {
+    let raw = config_command(executable, &["config", "path"])?;
+    let line = raw.lines().last().unwrap_or("").trim();
+    if line.is_empty() {
+        return Err("O OMP não informou o diretório de configuração.".into());
+    }
+    Ok(PathBuf::from(line))
+}
+
 /// Lê `modelRoles` como mapa papel → `provider/modelo[:nível]`.
 pub fn model_roles(executable: &str) -> Result<Map<String, Value>, String> {
     let raw = config_command(executable, &["config", "get", "modelRoles", "--json"])?;

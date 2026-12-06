@@ -212,6 +212,41 @@ impl ProjectsStore {
         Ok(Some(project.path.clone()))
     }
 
+    /// Caminho de um projeto cadastrado, validado no disco.
+    pub fn path_of(&self, id: &str) -> Result<String, String> {
+        let store = self
+            .inner
+            .lock()
+            .map_err(|_| "Estado de projetos indisponível.".to_string())?;
+        let project = store
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| "Projeto não encontrado.".to_string())?;
+        check_directory(&project.path).map_err(|problem| {
+            format!(
+                "O projeto \"{}\" não pode ser usado: {problem}",
+                project.name
+            )
+        })?;
+        Ok(project.path.clone())
+    }
+
+    /// Nome exibido de um projeto cadastrado.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let store = self.inner.lock().ok()?;
+        store
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.clone())
+    }
+
+    /// Id do projeto ativo, se houver.
+    pub fn active_id(&self) -> Option<String> {
+        self.inner.lock().ok()?.active_id.clone()
+    }
+
     pub fn state(&self) -> Result<ProjectsState, String> {
         let store = self
             .inner

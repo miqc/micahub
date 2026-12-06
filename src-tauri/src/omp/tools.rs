@@ -45,6 +45,9 @@ pub fn describe(name: &str) -> ToolDescriptor {
         "write" | "create" => ("Escrever arquivo", ToolCategory::Edit),
         "edit" | "patch" | "apply_patch" => ("Editar arquivo", ToolCategory::Edit),
         "bash" | "shell" | "exec" | "run" => ("Executar comando", ToolCategory::Shell),
+        // `eval` roda código no motor do agente (JS/TS), não um comando de
+        // terminal: rótulo próprio para o bloco não aparecer como "eval".
+        "eval" => ("Executar código", ToolCategory::Shell),
         "grep" | "search" | "find" | "glob" => ("Buscar no projeto", ToolCategory::Search),
         "web_search" | "fetch" | "http" => ("Consultar a web", ToolCategory::Network),
         "task" | "agent" | "delegate" => ("Acionar subagente", ToolCategory::Agent),
@@ -111,6 +114,11 @@ impl ToolTracker {
     pub fn set_cwd(&mut self, cwd: &str) {
         self.cwd = cwd.to_string();
         self.snapshots.clear();
+    }
+
+    /// Diretório de trabalho atual da sessão.
+    pub fn cwd(&self) -> String {
+        self.cwd.clone()
     }
 
     /// Sessão nova: nada pendente da instância anterior.
