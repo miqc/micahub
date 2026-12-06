@@ -12,6 +12,20 @@ dist
 dist-ssr
 *.local
 
+# Espelho do Instant Preview (gerado pelo MicaHub, nunca versionado)
+.micahub/
+
+# Diretórios de build do Rust além do padrão `src-tauri/target`
+src-tauri/target-*/
+
+# Sondagens e capturas locais: scripts de depuração, não fazem parte do app
+.probe/
+
+# Páginas escritas pelo agente na raiz do projeto são artefatos de teste;
+# a única página fonte é o `index.html` do Vite.
+/*.html
+!/index.html
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
