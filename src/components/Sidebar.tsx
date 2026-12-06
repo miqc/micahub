@@ -495,7 +495,6 @@ export function Sidebar({
     () => historySections(sessions, categories, filter, query),
     [categories, filter, query, sessions],
   );
-  const total = sections.reduce((sum, section) => sum + section.items.length, 0);
 
   let rowIndex = 0;
 
