@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { popIn, quick } from "../lib/motion";
+import { providerById } from "../lib/providers";
 import type { ModelEntry, ModelInfo } from "../types";
 import { Icon } from "./icons";
 
@@ -58,9 +59,12 @@ function ModelRow({
 }) {
   const context = formatContext(model.contextWindow);
   const price = formatPrice(model.cost);
-  const details = [model.provider, context ? `${context} contexto` : null, price]
+  // O provedor sai da linha de detalhes e vira selo: é o que distingue dois
+  // modelos de mesmo nome com preços diferentes.
+  const details = [context ? `${context} contexto` : null, price]
     .filter(Boolean)
     .join(" · ");
+  const provider = providerById(model.provider)?.name ?? model.provider;
   const level = entry?.thinkingLevel;
 
   return (
@@ -79,6 +83,12 @@ function ModelRow({
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-1.5">
           <span className="truncate text-xs text-mist-100">{model.name}</span>
+          <span
+            title={`Provedor: ${provider}`}
+            className="shrink-0 rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-px text-[9.5px] leading-3 text-mist-300"
+          >
+            {provider}
+          </span>
           {model.reasoning ? (
             <span className="shrink-0 rounded bg-accent/10 px-1.5 py-px text-[10px] text-accent/90">
               raciocínio
@@ -216,8 +226,7 @@ export function ModelPicker({
             ? "bg-white/[0.07] text-mist-100"
             : "text-mist-300 hover:bg-white/[0.05] hover:text-mist-100"
         }`}
-      >
-        <Icon name="spark" size={12} className="shrink-0 text-accent/80" />
+        >
         <span className="truncate text-2xs">{current?.name ?? "Modelo"}</span>
         <motion.span
           animate={{ rotate: open ? 180 : 0 }}
@@ -280,6 +289,9 @@ export function ModelPicker({
                       >
                         <span className="min-w-0 flex-1 truncate">
                           {model.name}
+                        </span>
+                        <span className="shrink-0 text-[9.5px] text-mist-500">
+                          {providerById(model.provider)?.name ?? model.provider}
                         </span>
                         {active ? (
                           <Icon name="check" size={11} className="shrink-0 text-accent" />

@@ -17,6 +17,10 @@ name = "micahub_lib"
 # exportar os símbolos do DLL do app ("export ordinal too large").
 crate-type = ["staticlib", "rlib"]
 
+[dev-dependencies]
+# Testes que sobem um servidor de verdade precisam de runtime multi-thread.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -25,6 +29,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1", features = ["process", "io-util", "sync", "rt", "time"] }
 tauri-plugin-dialog = "2"

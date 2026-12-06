@@ -110,7 +110,6 @@ export function ThinkingPicker({
             : "text-mist-300 hover:bg-white/[0.05] hover:text-mist-100"
         }`}
       >
-        <Icon name="spark" size={12} className="shrink-0 text-accent/80" />
         <span className="hidden xl:inline">{label}</span>
         <span className="flex items-end gap-[2px] xl:hidden" aria-hidden="true">
           {steps.map((step, index) => (
