@@ -481,3 +481,13 @@ export type PreviewState = {
   /** Motivo de falha ou de arquivos que não puderam ser copiados. */
   error: string | null;
 };
+
+/** Configuração inicial vista pelo onboarding. */
+export type OnboardingState = {
+  /** A experiência já foi concluída alguma vez. */
+  completed: boolean;
+  /** Existe chave do InferHub gravada (pode estar revogada). */
+  keyConfigured: boolean;
+  /** Quantos modelos estão no stack. */
+  stackLen: number;
+};

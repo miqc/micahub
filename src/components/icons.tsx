@@ -16,6 +16,8 @@ import {
   Layers,
   LoaderCircle,
   Ellipsis,
+  Eye,
+  EyeOff,
   Maximize2,
   MessagesSquare,
   Minimize2,
@@ -96,6 +98,8 @@ const ICONS: Record<string, LucideIcon> = {
   trash: Trash2,
   tag: Tag,
   star: Star,
+  eye: Eye,
+  "eye-off": EyeOff,
 };
 
 export type IconName = keyof typeof ICONS;

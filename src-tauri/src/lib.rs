@@ -2,6 +2,7 @@ mod inferhub;
 mod library;
 mod models;
 mod omp;
+mod preferences;
 mod preview;
 mod projects;
 mod providers;
@@ -15,6 +16,7 @@ use tauri::{Manager, State};
 
 use library::{ChatCategory, LibraryStore};
 use omp::{sessions, Bridge, Environment, SessionHistory, SessionSummary};
+use preferences::PreferencesStore;
 use preview::{PreviewState, PreviewWorkspace};
 use projects::{ProjectsState, ProjectsStore};
 use titles::TitlesStore;
@@ -27,6 +29,7 @@ type Projects<'a> = State<'a, Arc<ProjectsStore>>;
 type Titles<'a> = State<'a, Arc<TitlesStore>>;
 type Library<'a> = State<'a, Arc<LibraryStore>>;
 type Workspaces<'a> = State<'a, Arc<WorkspaceManager>>;
+type Preferences<'a> = State<'a, Arc<PreferencesStore>>;
 /// Aplica o que é do MicaHub sobre o resumo lido do arquivo do OMP: o nome
 /// escolhido/gerado (que vence o derivado da mensagem) e a categoria.
 fn decorate(
@@ -154,6 +157,56 @@ async fn provider_connect(
 #[tauri::command]
 fn provider_disconnect(store: Providers<'_>, provider: String) -> Result<(), String> {
     store.clear(&ensure_provider(&provider)?)
+}
+
+/// O que a configuração inicial ainda precisa.
+///
+/// A interface decide por aqui se abre o onboarding e em qual etapa começa:
+/// chave ausente leva à conexão; chave válida sem stack leva à seleção. Uma vez
+/// concluída, a experiência não volta — mesmo que o usuário esvazie o stack
+/// depois, a mudança é feita nas configurações normais.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OnboardingState {
+    /// A configuração inicial já foi concluída alguma vez.
+    completed: bool,
+    /// Existe chave do InferHub gravada (não implica que ainda seja válida).
+    key_configured: bool,
+    /// Quantos modelos estão no stack.
+    stack_len: usize,
+}
+
+fn onboarding_of(
+    preferences: &PreferencesStore,
+    providers: &ProvidersStore,
+    models: &ModelsStore,
+) -> OnboardingState {
+    OnboardingState {
+        completed: preferences.onboarding_completed_at().is_some(),
+        key_configured: providers.key_of("inferhub").is_some(),
+        stack_len: models.state().stack.len(),
+    }
+}
+
+#[tauri::command]
+fn onboarding_state(
+    preferences: Preferences<'_>,
+    providers: Providers<'_>,
+    models: Models<'_>,
+) -> OnboardingState {
+    onboarding_of(&preferences, &providers, &models)
+}
+
+/// Fecha a configuração inicial. A chave e o stack já foram gravados pelos
+/// comandos que os receberam; aqui só o marco de conclusão é persistido.
+#[tauri::command]
+fn onboarding_complete(
+    preferences: Preferences<'_>,
+    providers: Providers<'_>,
+    models: Models<'_>,
+) -> Result<OnboardingState, String> {
+    preferences.mark_onboarding_complete()?;
+    Ok(onboarding_of(&preferences, &providers, &models))
 }
 
 /// Custo de hoje do modelo em uso no chat.
@@ -1035,6 +1088,10 @@ pub fn run() {
             let startup_project = store.active_id();
             let startup_workspaces = Arc::clone(&app.state::<Arc<WorkspaceManager>>());
             app.manage(store);
+            // Preferências do aplicativo: marco do onboarding concluído.
+            app.manage(Arc::new(PreferencesStore::load(
+                config_dir.join("preferences.json"),
+            )));
             app.manage(Arc::new(TitlesStore::load(
                 config_dir.join("titles.json"),
             )));
@@ -1142,6 +1199,8 @@ pub fn run() {
             provider_status,
             provider_connect,
             provider_disconnect,
+            onboarding_state,
+            onboarding_complete,
             inferhub_usage,
             inferhub_model_today,
             models_state,

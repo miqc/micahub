@@ -16,6 +16,7 @@ import { Welcome } from "./components/Welcome";
 import { Icon } from "./components/icons";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
 import { AgentStatus, type AgentPhase } from "./components/AgentStatus";
+import { Onboarding } from "./components/onboarding/Onboarding";
 import { basename, samePath } from "./lib/paths";
 import { isPreviewable } from "./lib/files";
 import type { TurnFile } from "./types";
@@ -27,6 +28,7 @@ import { useModels } from "./hooks/useModels";
 import { inTauri, useOmpSession } from "./hooks/useOmpSession";
 import { usePreview } from "./hooks/usePreview";
 import { useSidebarWidth } from "./hooks/useSidebarWidth";
+import { useOnboarding } from "./hooks/useOnboarding";
 
 import type { SessionSummary } from "./types";
 
@@ -44,6 +46,8 @@ function App() {
   const side = useOmpSession(projectId, 1, false);
   const library = useChatLibrary();
   const models = useModels();
+  // Configuração inicial: camada sobre a interface, só na primeira abertura.
+  const onboarding = useOnboarding();
   // Painel direito: cada conversa tem o próprio preview. A visibilidade é
   // derivada da conversa ativa + preferência persistida no workspace; nunca
   // acumulada. "Espiar" abre o painel manualmente e não é persistido.
@@ -772,6 +776,10 @@ function App() {
             onToggle={togglePreview}
           />
         </div>
+
+        {/* Camada de configuração inicial: fica por cima de tudo e some quando
+            a chave e o stack estiverem prontos. */}
+        <Onboarding onboarding={onboarding} models={models} />
       </div>
     </MotionConfig>
   );
