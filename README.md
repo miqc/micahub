@@ -93,7 +93,7 @@ Para gerar uma nova: `npx tauri signer generate -w src-tauri/.tauri/micahub.key`
 ```bash
 npm run build:installer   # instalador + .sig
 npm run latest:json       # manifest do updater em .../bundle/nsis/latest.json
-git tag v1.0.0 && git push origin v1.0.0
+git tag v1.0.0-beta.1 && git push origin v1.0.0-beta.1
 ```
 
 A tag dispara `.github/workflows/release.yml`, que recompila no CI e publica um

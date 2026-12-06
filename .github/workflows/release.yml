@@ -2,10 +2,12 @@ name: Release
 
 # Publica o instalador do MicaHub quando uma tag `v*` é enviada:
 #
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v1.0.0-beta.1 && git push origin v1.0.0-beta.1
 #
 # O release sai como rascunho: revise as notas e publique. Também dá para
 # disparar a mão pela aba Actions (`workflow_dispatch`), sem criar tag.
+# Tag com sufixo (`-beta.1`, `-rc.2`) publica como pré-release: o GitHub não a
+# trata como "latest", então o updater dos usuários estáveis não a oferece.
 #
 # Segredos necessários:
 #   TAURI_SIGNING_PRIVATE_KEY          conteúdo de src-tauri/.tauri/micahub.key
@@ -110,6 +112,7 @@ jobs:
         with:
           name: MicaHub ${{ github.ref_name }}
           draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             Aplicativo desktop para conversar com um agente de código, com
             Instant Preview por conversa. Este pacote já traz o motor do
@@ -129,6 +132,9 @@ jobs:
             O aplicativo verifica novas versões pelo `latest.json` deste
             repositório. Os pacotes são verificados com a chave pública
             embutida antes de serem instalados.
+
+            Esta é uma versão de teste: por ser pré-release, ela não é
+            oferecida automaticamente a quem já usa a versão estável.
 
             **Seus dados**
             Projetos, conversas, workspaces e credenciais ficam em
