@@ -2188,6 +2188,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-updater",
  "tokio",
+ "webview2-com-sys",
 ]
 
 [[package]]

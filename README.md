@@ -94,6 +94,8 @@ npm run latest:json       # updater manifest at .../bundle/nsis/latest.json
 
 Output lands in `src-tauri/target/release/bundle/nsis/`; the version comes from `package.json`. The signing key lives outside the repo at `src-tauri/.tauri/micahub.key` and is read automatically. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which rebuilds on CI and publishes a draft release with the installer, its `.sig` and `latest.json`.
 
+The build uses the GNU toolchain declared in the root `rust-toolchain.toml`. On Windows GNU, WebView2 is linked dynamically, so `WebView2Loader.dll` (x64) must sit next to `MicaHub.exe`; `build-installer.mjs` ends by running `verify-installer.mjs`, which reads the produced NSIS package and fails the release if the DLL is missing, is not x64, or differs from the one in `target/release/`.
+
 ## Where data lives
 
 | Path | Contents |

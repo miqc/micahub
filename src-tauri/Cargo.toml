@@ -31,6 +31,14 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+# No toolchain GNU o WebView2 é linkado dinamicamente: a WebView2Loader.dll
+# precisa ir junto do executável. Quem disponibiliza a DLL é o build script do
+# webview2-com-sys; declará-lo como build-dependency garante que ele rode
+# antes do nosso (ver build.rs), em vez de depender da ordem de execução dos
+# build scripts num build limpo.
+[target.'cfg(all(windows, target_env = "gnu"))'.build-dependencies]
+webview2-com-sys = "0.39"
+
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
@@ -50,3 +58,9 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[lints.cargo]
+# `webview2-com-sys` é build-dependency para garantir a ordem do build script
+# (ver build.rs), não para usar a API; o aviso de dependência não usada não se
+# aplica.
+unused_dependencies = "allow"

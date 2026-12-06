@@ -1,0 +1,12 @@
+# O toolchain fica na raiz do projeto, e não em `src-tauri/`.
+#
+# O Tauri CLI resolve o target triple rodando `rustc -vV` no diretório de onde
+# é chamado (a raiz) para montar as configurações do empacotador. Com o arquivo
+# apenas em `src-tauri/`, esse `rustc` caía no toolchain padrão do rustup
+# (MSVC) enquanto o `cargo build`, executado em `src-tauri/`, usava o GNU: o
+# bundler então não reconhecia o target como `*-gnu` e omitia a
+# `WebView2Loader.dll` do instalador NSIS — instalando um aplicativo que não
+# inicia. Na raiz, rustup encontra o arquivo tanto para o `rustc` do CLI quanto
+# para o `cargo` em `src-tauri/`, e os dois concordam no triple.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"

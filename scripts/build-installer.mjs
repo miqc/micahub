@@ -34,5 +34,18 @@ const result = spawnSync(
 );
 if (result.error) {
   console.error(`[build] falha ao executar o Tauri CLI: ${result.error.message}`);
+  process.exit(1);
 }
-process.exit(result.status ?? 1);
+if (result.status !== 0) {
+  process.exit(result.status ?? 1);
+}
+
+// O instalador só é aceito se trouxer a WebView2Loader.dll x64 ao lado do
+// executável: no toolchain GNU o WebView2 é linkado dinamicamente e, sem ela,
+// o aplicativo instalado não inicia.
+const verify = spawnSync(
+  process.execPath,
+  [join(root, "scripts", "verify-installer.mjs")],
+  { cwd: root, stdio: "inherit" },
+);
+process.exit(verify.status ?? 1);
